@@ -133,6 +133,22 @@ Default roots (all overridable via environment variables):
 
 For multi-provider local AI gateway routing (Bifrost) and cross-agent provider policy sync, see [bifrost-agent-kit](https://github.com/mmkolpakov/bifrost-agent-kit). `agent-session-kit` has no dependency on Bifrost.
 
+## Verified Portability Matrix
+
+| Source ↓ / Target → | Antigravity | Codex CLI (`0.178+`) | Claude Code (`2.1+`) | DeepSeek Harness (`dsh`) |
+|---|---|---|---|---|
+| **Antigravity** | **L1** `pack`/`restore` (live-verified) | **L3** `convert` + `codex exec resume` (**live-verified** `rc=0`) | **L3** `convert` (schema round-trip only; CLI not installed) | **L2** `handoff --out - \| dsh headless -` (**live-verified** `rc=0`) |
+| **Codex CLI** | **L2** `handoff` Markdown only | **L1** `pack`/`restore` (unit-tested) | **L3** `convert` (schema round-trip only; CLI not installed) | **L2** `handoff --out - \| dsh headless -` |
+| **Claude Code** | **L2** `handoff` Markdown only | **L3** `convert` + `codex exec resume` (**live-verified** `rc=0`) | **L1** `pack`/`restore` (unit-tested) | **L2** `handoff --out - \| dsh headless -` |
+| **DeepSeek Harness** | Out of scope (use `dsh-session-log-export`) | Out of scope (use `dsh-session-log-export` or upstream) | Out of scope (use `dsh-session-log-export` or upstream) | Native `dsh --session-id` |
+
+## Upstream Alternatives and Kill-Switch
+
+`agent-session-kit` intentionally stays small (L1 verified bundles, L2 redacted private-Git archive/handoff, and minimal L3 text-turn conversion). Do not rebuild broad ecosystem tooling here:
+
+- **Broad multi-harness conversion (18+ harnesses):** evaluate [`xhluca/session-migrate`](https://github.com/xhluca/session-migrate) (MIT). Kill-switch: retire `askit convert` if upstream covers Antigravity and live-verified Codex resume.
+- **Native DeepSeek Harness (`dsh`) sessions:** never hand-craft `.v4.jsonl.zstd` files externally. Use L2 Markdown piping (`askit handoff ... --out - | dsh headless -`) today, built-in `@deepseek-ai/dsh-session-log-export` for exports, or—if native stored `dsh` sessions are ever required—write a thin Cordis plugin using `dsh`'s official `ctx.sessionPersistence` seam (modeled on first-party `@deepseek-ai/dsh-deepseek-chat-import`). For migrating skills/configs into `dsh`, see [`sjh9714/dsh-movein`](https://github.com/sjh9714/dsh-movein) (MIT).
+
 ## v1.0 Stability and Extension Seams
 
 - **Frozen in v1.0:**

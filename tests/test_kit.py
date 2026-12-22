@@ -458,6 +458,37 @@ class TestL3Convert(SyntheticFixturesMixin, unittest.TestCase):
             self.assertNotIn("sk-synth1234567890abcdef", cl_recs[0]["message"]["content"][0]["text"])
             self.assertEqual(len(parse_claude(claude_out).turns), 2)
 
+    def test_parse_codex_0178_model_from_provenance_and_turn_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "rollout-0178.jsonl")
+            _write_jsonl(
+                p,
+                [
+                    {
+                        "timestamp": "2026-12-22T10:00:00Z",
+                        "type": "session_meta",
+                        "payload": {
+                            "id": "cx-178",
+                            "cwd": "/tmp/demo",
+                            "base_instructions": {"provenance": {"type": "model", "model": "prov/model-a"}},
+                        },
+                    },
+                    {
+                        "timestamp": "2026-12-22T10:00:01Z",
+                        "type": "turn_context",
+                        "payload": {"model": "prov/model-b"},
+                    },
+                    {
+                        "timestamp": "2026-12-22T10:00:02Z",
+                        "type": "response_item",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                    },
+                ],
+            )
+            ir = parse_codex(p)
+            self.assertEqual(ir.model, "prov/model-b")
+            self.assertEqual(len(ir.turns), 1)
+
 
 class TestCliSmoke(SyntheticFixturesMixin, unittest.TestCase):
     def test_cli_pack_restore_and_doctor(self) -> None:

@@ -169,8 +169,15 @@ def parse_codex(path: str) -> SessionIR:
                     ir.cwd = str(payload["cwd"])
                 if payload.get("model"):
                     ir.model = str(payload["model"])
+                elif isinstance(payload.get("base_instructions"), dict):
+                    prov = payload["base_instructions"].get("provenance")
+                    if isinstance(prov, dict) and prov.get("model"):
+                        ir.model = str(prov["model"])
                 if payload.get("id"):
                     ir.session_id = str(payload["id"])
+            elif rtype == "turn_context":
+                if payload.get("model"):
+                    ir.model = str(payload["model"])
             elif rtype == "event_msg":
                 ptype = payload.get("type")
                 if ptype == "user_message" and isinstance(payload.get("message"), str):
