@@ -1,0 +1,395 @@
+"""Level 1 portability: machine-to-machine session bundle pack and verified restore."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import posixpath
+import tarfile
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Any
+
+from .adapters import (
+    SUPPORTED_AGENTS,
+    SourceRoots,
+    discover_session_files,
+    escape_claude_project_dir,
+    parse_session,
+)
+from .redact import redact_text
+
+MANIFEST_NAME = "manifest.json"
+SCHEMA_VERSION = 1
+TEXT_EXTENSIONS = {".jsonl", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}
+
+
+class BundleError(RuntimeError):
+    """Raised when packing or restoring a session bundle fails safety or integrity checks."""
+
+
+@dataclass
+class PackResult:
+    bundle_path: str
+    agent: str
+    session_id: str
+    files_packed: int
+    total_bytes: int
+    redacted: bool
+
+
+@dataclass
+class RestoreResult:
+    agent: str
+    session_id: str
+    dry_run: bool
+    files_restored: list[str] = field(default_factory=list)
+    remaps_applied: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _resolve_session_source(agent: str, session_ref: str, roots: SourceRoots) -> str:
+    expanded = os.path.expanduser(session_ref)
+    if os.path.exists(expanded):
+        if agent == "antigravity" and os.path.isdir(expanded):
+            candidate = os.path.join(expanded, ".system_generated", "logs", "transcript.jsonl")
+            if os.path.isfile(candidate):
+                return candidate
+        if os.path.isfile(expanded):
+            return expanded
+        raise BundleError(f"Path exists but is not a valid {agent} session transcript: {expanded}")
+
+    files = discover_session_files(agent, roots)
+    if not files:
+        raise BundleError(f"No local {agent} sessions found.")
+    if session_ref == "latest":
+        return files[0]
+    for path in files:
+        if session_ref in path:
+            return path
+    raise BundleError(f"Session {session_ref!r} not found for agent {agent!r}.")
+
+
+def _collect_files(
+    agent: str, transcript_path: str, roots: SourceRoots, include_artifacts: bool
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Return (session_id, default_target_subdir, list[(abs_src, relpath)])."""
+    transcript_path = os.path.abspath(transcript_path)
+    if agent == "antigravity":
+        conv_dir = os.path.dirname(os.path.dirname(os.path.dirname(transcript_path)))
+        session_id = os.path.basename(conv_dir)
+        default_subdir = posixpath.join(".gemini", "antigravity", "brain", session_id)
+        entries: list[tuple[str, str]] = []
+        logs_dir = os.path.join(conv_dir, ".system_generated", "logs")
+        for fn in sorted(os.listdir(logs_dir)):
+            full = os.path.join(logs_dir, fn)
+            if os.path.isfile(full) and fn.endswith(".jsonl"):
+                rel = posixpath.join(".system_generated", "logs", fn)
+                entries.append((full, rel))
+        if include_artifacts and os.path.isdir(conv_dir):
+            for fn in sorted(os.listdir(conv_dir)):
+                full = os.path.join(conv_dir, fn)
+                if os.path.isfile(full) and fn.endswith(".md"):
+                    entries.append((full, fn))
+        return session_id, default_subdir, entries
+
+    if agent == "codex":
+        session_id = os.path.splitext(os.path.basename(transcript_path))[0]
+        rel_from_codex = ""
+        codex_root = os.path.abspath(roots.codex_dir)
+        try:
+            common = os.path.commonpath([codex_root, transcript_path])
+        except ValueError:
+            common = ""
+        if common == codex_root:
+            rel_dir = os.path.relpath(os.path.dirname(transcript_path), codex_root)
+            rel_from_codex = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+        default_subdir = (
+            posixpath.join(".codex", "sessions", rel_from_codex)
+            if rel_from_codex
+            else posixpath.join(".codex", "sessions")
+        )
+        return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))]
+
+    if agent == "claude":
+        session_id = os.path.splitext(os.path.basename(transcript_path))[0]
+        project_dir_name = os.path.basename(os.path.dirname(transcript_path))
+        default_subdir = posixpath.join(".claude", "projects", project_dir_name)
+        return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))]
+
+    raise BundleError(f"Unsupported agent: {agent!r}")
+
+
+def pack_session(
+    agent: str,
+    session_ref: str,
+    out_path: str,
+    *,
+    roots: SourceRoots | None = None,
+    source_home: str | None = None,
+    source_cwd: str | None = None,
+    include_artifacts: bool = True,
+    redact: bool = False,
+) -> PackResult:
+    """Pack a native agent session into a `.tar.gz` bundle with `manifest.json`."""
+    if agent not in SUPPORTED_AGENTS:
+        raise BundleError(f"Unsupported agent: {agent!r}")
+    roots = roots or SourceRoots()
+    transcript_path = _resolve_session_source(agent, session_ref, roots)
+    ir = parse_session(agent, transcript_path)
+    session_id, default_subdir, file_list = _collect_files(
+        agent, transcript_path, roots, include_artifacts=include_artifacts
+    )
+    if not file_list:
+        raise BundleError(f"No files found to pack for session {session_id!r}.")
+
+    resolved_home = os.path.abspath(os.path.expanduser(source_home or "~"))
+    resolved_cwd = os.path.abspath(os.path.expanduser(source_cwd)) if source_cwd else ir.cwd
+
+    manifest_files: list[dict[str, Any]] = []
+    payloads: list[tuple[str, bytes, int]] = []
+    total_bytes = 0
+
+    for src_abs, relpath in file_list:
+        arcname = posixpath.join("data", relpath)
+        with open(src_abs, "rb") as fh:
+            raw = fh.read()
+        ext = os.path.splitext(src_abs)[1].lower()
+        if redact and ext in TEXT_EXTENSIONS:
+            raw = redact_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
+        digest = _sha256_bytes(raw)
+        mtime = int(os.path.getmtime(src_abs))
+        manifest_files.append(
+            {
+                "arcname": arcname,
+                "relpath": relpath,
+                "sha256": digest,
+                "size": len(raw),
+            }
+        )
+        payloads.append((arcname, raw, mtime))
+        total_bytes += len(raw)
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "tool": "agent-session-kit",
+        "agent": agent,
+        "session_id": session_id,
+        "created_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source_home": resolved_home,
+        "source_cwd": resolved_cwd,
+        "default_target_subdir": default_subdir,
+        "redacted": redact,
+        "files": manifest_files,
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
+
+    out_abs = os.path.abspath(os.path.expanduser(out_path))
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+    with tarfile.open(out_abs, "w:gz") as tf:
+        m_info = tarfile.TarInfo(name=MANIFEST_NAME)
+        m_info.size = len(manifest_bytes)
+        m_info.mtime = now_ts
+        m_info.mode = 0o600
+        tf.addfile(m_info, io.BytesIO(manifest_bytes))
+
+        for arcname, raw, mtime in payloads:
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(raw)
+            info.mtime = mtime
+            info.mode = 0o600
+            tf.addfile(info, io.BytesIO(raw))
+
+    os.chmod(out_abs, 0o600)
+    return PackResult(
+        bundle_path=out_abs,
+        agent=agent,
+        session_id=session_id,
+        files_packed=len(payloads),
+        total_bytes=total_bytes,
+        redacted=redact,
+    )
+
+
+def _validate_safe_relpath(raw_path: str, label: str) -> str:
+    if not raw_path or raw_path.startswith("/") or "\\" in raw_path:
+        raise BundleError(f"Unsafe {label} path in bundle: {raw_path!r}")
+    parts = PurePosixPath(raw_path).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise BundleError(f"Path traversal rejected in {label}: {raw_path!r}")
+    return posixpath.join(*parts)
+
+
+def _validate_tar_members(members: list[tarfile.TarInfo]) -> dict[str, tarfile.TarInfo]:
+    """Reject symlinks, hardlinks, devices, absolute paths, and traversal before any read."""
+    by_name: dict[str, tarfile.TarInfo] = {}
+    for m in members:
+        if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+            raise BundleError(f"Unsupported non-regular tar member rejected: {m.name!r}")
+        if m.isdir():
+            _validate_safe_relpath(m.name.rstrip("/"), "directory")
+            continue
+        if not m.isfile():
+            raise BundleError(f"Unsupported tar member type rejected: {m.name!r}")
+        norm = _validate_safe_relpath(m.name, "member")
+        if norm in by_name:
+            raise BundleError(f"Duplicate tar member rejected: {norm!r}")
+        by_name[norm] = m
+    return by_name
+
+
+def _apply_remaps(raw: bytes, relpath: str, remaps: list[tuple[str, str]]) -> bytes:
+    if not remaps:
+        return raw
+    ext = os.path.splitext(relpath)[1].lower()
+    if ext not in TEXT_EXTENSIONS:
+        return raw
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    for src, dst in remaps:
+        if src and dst and src != dst:
+            text = text.replace(src, dst)
+    return text.encode("utf-8")
+
+
+def restore_bundle(
+    bundle_path: str,
+    *,
+    target_dir: str | None = None,
+    target_home: str | None = None,
+    target_cwd: str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> RestoreResult:
+    """Verify and restore a `.tar.gz` session bundle with path-traversal and sha256 guards."""
+    bundle_abs = os.path.abspath(os.path.expanduser(bundle_path))
+    if not os.path.isfile(bundle_abs):
+        raise BundleError(f"Bundle file not found: {bundle_abs}")
+
+    with tarfile.open(bundle_abs, "r:gz") as tf:
+        members = _validate_tar_members(tf.getmembers())
+        if MANIFEST_NAME not in members:
+            raise BundleError(f"Bundle missing required {MANIFEST_NAME}.")
+        manifest_fh = tf.extractfile(members[MANIFEST_NAME])
+        if manifest_fh is None:
+            raise BundleError(f"Unable to read {MANIFEST_NAME} from bundle.")
+        try:
+            manifest = json.loads(manifest_fh.read().decode("utf-8"))
+        except Exception as exc:
+            raise BundleError(f"Invalid {MANIFEST_NAME}: {exc}") from exc
+
+        if manifest.get("schema_version") != SCHEMA_VERSION:
+            raise BundleError(
+                f"Unsupported manifest schema_version: {manifest.get('schema_version')!r}"
+            )
+        agent = str(manifest.get("agent") or "")
+        if agent not in SUPPORTED_AGENTS:
+            raise BundleError(f"Unsupported agent in manifest: {agent!r}")
+        session_id = str(manifest.get("session_id") or "")
+        files_spec = manifest.get("files")
+        if not isinstance(files_spec, list) or not files_spec:
+            raise BundleError("Manifest contains no files.")
+
+        # Verify every manifest file exists, matches sha256, and no unlisted files lurk in bundle.
+        expected_arcnames = {MANIFEST_NAME}
+        verified_entries: list[tuple[str, bytes, int]] = []
+        for item in files_spec:
+            if not isinstance(item, dict):
+                raise BundleError("Malformed file entry in manifest.")
+            arcname = _validate_safe_relpath(str(item.get("arcname") or ""), "manifest arcname")
+            relpath = _validate_safe_relpath(str(item.get("relpath") or ""), "manifest relpath")
+            expected_sha = str(item.get("sha256") or "")
+            if arcname not in members:
+                raise BundleError(f"Manifest entry missing from archive: {arcname}")
+            expected_arcnames.add(arcname)
+            fh = tf.extractfile(members[arcname])
+            if fh is None:
+                raise BundleError(f"Unable to extract member: {arcname}")
+            raw = fh.read()
+            actual_sha = _sha256_bytes(raw)
+            if actual_sha != expected_sha:
+                raise BundleError(
+                    f"SHA-256 mismatch for {arcname}: expected {expected_sha}, got {actual_sha}"
+                )
+            verified_entries.append((relpath, raw, int(members[arcname].mtime)))
+
+        unexpected = sorted(set(members.keys()) - expected_arcnames)
+        if unexpected:
+            raise BundleError(f"Archive contains unlisted members not in manifest: {unexpected}")
+
+    source_home = str(manifest.get("source_home") or "")
+    source_cwd = str(manifest.get("source_cwd") or "")
+    resolved_target_home = os.path.abspath(os.path.expanduser(target_home or "~"))
+    resolved_target_cwd = (
+        os.path.abspath(os.path.expanduser(target_cwd)) if target_cwd else ""
+    )
+
+    # Order remaps longest-first so workspace path replaces cleanly before $HOME prefix.
+    remaps: list[tuple[str, str]] = []
+    if source_cwd and resolved_target_cwd and source_cwd != resolved_target_cwd:
+        remaps.append((source_cwd, resolved_target_cwd))
+    if source_home and resolved_target_home and source_home != resolved_target_home:
+        remaps.append((source_home, resolved_target_home))
+    remaps.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    if target_dir:
+        dest_root = os.path.abspath(os.path.expanduser(target_dir))
+    else:
+        default_subdir = _validate_safe_relpath(
+            str(manifest.get("default_target_subdir") or ""), "default_target_subdir"
+        )
+        if agent == "claude" and resolved_target_cwd:
+            default_subdir = posixpath.join(
+                ".claude", "projects", escape_claude_project_dir(resolved_target_cwd)
+            )
+        dest_root = os.path.abspath(os.path.join(resolved_target_home, *default_subdir.split("/")))
+
+    planned: list[tuple[str, bytes, int]] = []
+    collisions: list[str] = []
+    for relpath, raw, mtime in verified_entries:
+        dest_path = os.path.abspath(os.path.join(dest_root, *relpath.split("/")))
+        if os.path.commonpath([dest_root, dest_path]) != dest_root:
+            raise BundleError(f"Resolved destination escapes target root: {dest_path}")
+        if os.path.exists(dest_path) and not force:
+            collisions.append(dest_path)
+        remapped = _apply_remaps(raw, relpath, remaps)
+        planned.append((dest_path, remapped, mtime))
+
+    if collisions:
+        joined = ", ".join(collisions)
+        raise BundleError(
+            f"Refusing to overwrite existing file(s) without --force: {joined}"
+        )
+
+    restored_paths: list[str] = []
+    for dest_path, data, mtime in planned:
+        restored_paths.append(dest_path)
+        if dry_run:
+            continue
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        with open(dest_path, "wb") as out_fh:
+            out_fh.write(data)
+        os.chmod(dest_path, 0o600)
+        if mtime > 0:
+            try:
+                os.utime(dest_path, (mtime, mtime))
+            except OSError:
+                pass
+
+    return RestoreResult(
+        agent=agent,
+        session_id=session_id,
+        dry_run=dry_run,
+        files_restored=restored_paths,
+        remaps_applied=remaps,
+    )

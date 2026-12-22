@@ -1,0 +1,406 @@
+"""Synthetic unit tests for agent-session-kit (zero real user data)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+from agent_session_kit.adapters import SourceRoots, parse_claude, parse_codex
+from agent_session_kit.archive import (
+    build_handoff_markdown,
+    list_archived_sessions,
+    run_backup,
+    search_archived_sessions,
+)
+from agent_session_kit.bundle import BundleError, pack_session, restore_bundle
+from agent_session_kit.cli import main as cli_main
+from agent_session_kit.convert import convert_session
+from agent_session_kit.redact import find_secrets, redact_text
+
+
+def _write_jsonl(path: str, records: list[dict]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
+
+
+class SyntheticFixturesMixin:
+    def _create_roots(self, base: str) -> SourceRoots:
+        agy_dir = os.path.join(base, "agy_brain")
+        codex_dir = os.path.join(base, "codex_sessions")
+        claude_dir = os.path.join(base, "claude_projects")
+        os.makedirs(agy_dir, exist_ok=True)
+        os.makedirs(codex_dir, exist_ok=True)
+        os.makedirs(claude_dir, exist_ok=True)
+
+        # Synthetic Antigravity session + artifact
+        agy_conv = os.path.join(agy_dir, "conv-synth-001")
+        _write_jsonl(
+            os.path.join(agy_conv, ".system_generated", "logs", "transcript.jsonl"),
+            [
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-01-15T10:00:00Z",
+                    "content": "Check /home/alice/work/demo/app.py for token sk-synth1234567890abcdef",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-01-15T10:00:05Z",
+                    "model": "demo-planner-1",
+                    "content": "Found hardcoded token in /home/alice/work/demo/app.py.",
+                },
+            ],
+        )
+        with open(os.path.join(agy_conv, "notes.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Notes\nBearer syntheticBearerTokenValue1234567890\n")
+
+        # Synthetic Codex session
+        codex_file = os.path.join(codex_dir, "2026", "01", "15", "rollout-synth-001.jsonl")
+        _write_jsonl(
+            codex_file,
+            [
+                {
+                    "timestamp": "2026-01-15T11:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-synth-001",
+                        "cwd": "/home/alice/work/demo",
+                        "model": "demo-codex-model",
+                    },
+                },
+                {
+                    "timestamp": "2026-01-15T11:00:01Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "user_message",
+                        "message": "Refactor parser in /home/alice/work/demo",
+                    },
+                },
+                {
+                    "timestamp": "2026-01-15T11:00:02Z",
+                    "type": "response_item",
+                    "payload": {"type": "reasoning", "encrypted_content": "opaque"},
+                },
+                {
+                    "timestamp": "2026-01-15T11:00:03Z",
+                    "type": "response_item",
+                    "payload": {"type": "function_call", "name": "shell", "arguments": "{}"},
+                },
+                {
+                    "timestamp": "2026-01-15T11:00:04Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "agent_message",
+                        "message": "Parser refactored with zero dependencies.",
+                    },
+                },
+            ],
+        )
+
+        # Synthetic Claude Code session
+        claude_file = os.path.join(claude_dir, "-home-alice-work-demo", "claude-synth-001.jsonl")
+        _write_jsonl(
+            claude_file,
+            [
+                {
+                    "type": "user",
+                    "uuid": "u-1",
+                    "parentUuid": None,
+                    "sessionId": "claude-synth-001",
+                    "timestamp": "2026-01-15T12:00:00Z",
+                    "cwd": "/home/alice/work/demo",
+                    "gitBranch": "main",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Summarize /home/alice/work/demo tests."}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a-1",
+                    "parentUuid": "u-1",
+                    "sessionId": "claude-synth-001",
+                    "timestamp": "2026-01-15T12:00:05Z",
+                    "cwd": "/home/alice/work/demo",
+                    "gitBranch": "main",
+                    "message": {
+                        "role": "assistant",
+                        "model": "demo-claude-model",
+                        "content": [
+                            {"type": "thinking", "thinking": "internal", "signature": "sig-xyz"},
+                            {"type": "tool_use", "id": "t-1", "name": "Read", "input": {}},
+                            {"type": "text", "text": "All synthetic unit tests pass."},
+                        ],
+                    },
+                },
+            ],
+        )
+
+        return SourceRoots(
+            antigravity_dir=agy_dir,
+            codex_dir=codex_dir,
+            claude_dir=claude_dir,
+        )
+
+
+class TestRedaction(unittest.TestCase):
+    def test_redacts_common_secret_shapes(self) -> None:
+        sample = "\n".join(
+            [
+                "key=sk-synth1234567890abcdef",
+                "gh=ghp_synthTokenValue1234567890",
+                "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePayload123456",
+                "url=https://alice:supersecret99@example.invalid/repo.git",
+                "auth=Bearer syntheticBearerTokenValue1234567890",
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEKEYDATA\n-----END RSA PRIVATE KEY-----",
+            ]
+        )
+        hits = set(find_secrets(sample))
+        self.assertTrue(
+            {"sk_key", "github_token", "jwt", "url_credentials", "bearer_token", "private_key"}
+            <= hits
+        )
+        redacted = redact_text(sample)
+        self.assertEqual(find_secrets(redacted), [])
+        self.assertNotIn("supersecret99", redacted)
+        self.assertNotIn("MIIEFAKEKEYDATA", redacted)
+
+
+class TestL1Bundle(SyntheticFixturesMixin, unittest.TestCase):
+    def test_pack_dry_run_restore_remap_and_overwrite_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            bundle = os.path.join(tmp, "codex.tar.gz")
+            packed = pack_session(
+                "codex",
+                "latest",
+                bundle,
+                roots=roots,
+                source_home="/home/alice",
+                source_cwd="/home/alice/work/demo",
+            )
+            self.assertEqual(packed.files_packed, 1)
+            self.assertTrue(os.path.isfile(bundle))
+
+            target_home = os.path.join(tmp, "bob_home")
+            target_cwd = os.path.join(target_home, "projects", "demo")
+
+            dry = restore_bundle(
+                bundle,
+                target_home=target_home,
+                target_cwd=target_cwd,
+                dry_run=True,
+            )
+            self.assertTrue(dry.dry_run)
+            self.assertEqual(len(dry.files_restored), 1)
+            self.assertFalse(os.path.exists(dry.files_restored[0]))
+
+            restored = restore_bundle(
+                bundle,
+                target_home=target_home,
+                target_cwd=target_cwd,
+                dry_run=False,
+            )
+            dest_file = restored.files_restored[0]
+            self.assertTrue(os.path.isfile(dest_file))
+            with open(dest_file, encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn(target_cwd, content)
+            self.assertNotIn("/home/alice/work/demo", content)
+
+            # Overwrite must fail without --force
+            with self.assertRaises(BundleError):
+                restore_bundle(bundle, target_home=target_home, target_cwd=target_cwd, force=False)
+
+            # Overwrite succeeds with --force
+            forced = restore_bundle(
+                bundle, target_home=target_home, target_cwd=target_cwd, force=True
+            )
+            self.assertEqual(forced.files_restored, [dest_file])
+
+    def test_claude_restore_updates_escaped_project_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            bundle = os.path.join(tmp, "claude.tar.gz")
+            pack_session(
+                "claude",
+                "latest",
+                bundle,
+                roots=roots,
+                source_home="/home/alice",
+                source_cwd="/home/alice/work/demo",
+            )
+            target_home = os.path.join(tmp, "bob_home")
+            target_cwd = "/home/bob/repos/demo"
+            res = restore_bundle(bundle, target_home=target_home, target_cwd=target_cwd)
+            self.assertIn("-home-bob-repos-demo", res.files_restored[0])
+
+    def test_antigravity_pack_and_restore_with_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            bundle = os.path.join(tmp, "agy.tar.gz")
+            packed = pack_session(
+                "antigravity", "conv-synth-001", bundle, roots=roots, source_home="/home/alice"
+            )
+            self.assertEqual(packed.files_packed, 2)  # transcript.jsonl + notes.md
+            target_home = os.path.join(tmp, "bob_home")
+            res = restore_bundle(bundle, target_home=target_home)
+            self.assertEqual(len(res.files_restored), 2)
+
+    def test_rejects_sha256_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            orig = os.path.join(tmp, "orig.tar.gz")
+            tampered = os.path.join(tmp, "tampered.tar.gz")
+            pack_session("codex", "latest", orig, roots=roots)
+
+            with tarfile.open(orig, "r:gz") as src, tarfile.open(tampered, "w:gz") as dst:
+                for m in src.getmembers():
+                    data = src.extractfile(m).read()
+                    if m.name.startswith("data/"):
+                        data += b"\n{\"tampered\": true}\n"
+                    info = tarfile.TarInfo(name=m.name)
+                    info.size = len(data)
+                    dst.addfile(info, io.BytesIO(data))
+
+            with self.assertRaises(BundleError) as ctx:
+                restore_bundle(tampered, target_dir=os.path.join(tmp, "out"))
+            self.assertIn("SHA-256 mismatch", str(ctx.exception))
+
+    def test_rejects_zip_slip_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evil_traversal = os.path.join(tmp, "traversal.tar.gz")
+            with tarfile.open(evil_traversal, "w:gz") as tf:
+                payload = b"pwned"
+                info = tarfile.TarInfo(name="../escape.txt")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            with self.assertRaises(BundleError):
+                restore_bundle(evil_traversal, target_dir=os.path.join(tmp, "out1"))
+
+            evil_symlink = os.path.join(tmp, "symlink.tar.gz")
+            with tarfile.open(evil_symlink, "w:gz") as tf:
+                info = tarfile.TarInfo(name="data/link")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                tf.addfile(info)
+            with self.assertRaises(BundleError):
+                restore_bundle(evil_symlink, target_dir=os.path.join(tmp, "out2"))
+
+
+class TestL2ArchiveAndHandoff(SyntheticFixturesMixin, unittest.TestCase):
+    def test_backup_redacts_hardens_and_blocks_secrets_in_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            archive_dir = os.path.join(tmp, "archive")
+
+            summary = run_backup(archive_dir, roots=roots, push=False)
+            self.assertTrue(summary.committed)
+            self.assertEqual(summary.total_indexed, 3)
+            self.assertEqual(summary.exported_sessions, 3)
+            self.assertEqual(summary.exported_artifacts, 1)
+
+            # Verify 0700 permissions and pre-commit hook presence
+            mode = stat.S_IMODE(os.stat(archive_dir).st_mode)
+            self.assertEqual(mode, 0o700)
+            hook = os.path.join(archive_dir, ".git", "hooks", "pre-commit")
+            self.assertTrue(os.path.isfile(hook) and os.access(hook, os.X_OK))
+
+            # Verify secrets were redacted in archived files
+            agy_digest = os.path.join(archive_dir, "sessions", "antigravity")
+            found_md = []
+            for root_d, _dirs, files in os.walk(agy_digest):
+                for fn in files:
+                    if fn.endswith(".md"):
+                        with open(os.path.join(root_d, fn), encoding="utf-8") as fh:
+                            found_md.append(fh.read())
+            self.assertTrue(found_md)
+            self.assertNotIn("sk-synth1234567890abcdef", found_md[0])
+            self.assertIn("[REDACTED_SK]", found_md[0])
+
+            # Verify list, search, and handoff
+            rows = list_archived_sessions(archive_dir)
+            self.assertEqual(len(rows), 3)
+            hits = search_archived_sessions("refactored", archive_dir)
+            self.assertEqual(len(hits), 1)
+
+            _src, brief = build_handoff_markdown(
+                "codex", "latest", repo_dir=archive_dir, turns=4, refresh=False
+            )
+            self.assertIn("Cross-Agent Session Handoff", brief)
+            self.assertIn("Parser refactored", brief)
+
+            # Verify pre-commit hook blocks an unredacted secret staged manually
+            leak_file = os.path.join(archive_dir, "leak.txt")
+            with open(leak_file, "w", encoding="utf-8") as fh:
+                fh.write("oops sk-liveSecretShouldBeBlocked123456\n")
+            subprocess.run(["git", "-C", archive_dir, "add", "leak.txt"], check=True)
+            res = subprocess.run(
+                ["git", "-C", archive_dir, "commit", "-m", "should fail"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("blocked commit", res.stderr)
+
+
+class TestL3Convert(SyntheticFixturesMixin, unittest.TestCase):
+    def test_codex_to_claude_and_back_with_loss_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            codex_src = os.path.join(
+                roots.codex_dir, "2026", "01", "15", "rollout-synth-001.jsonl"
+            )
+            claude_out = os.path.join(tmp, "from-codex.jsonl")
+            rep1 = convert_session("codex", "claude", codex_src, claude_out)
+            self.assertEqual(rep1.turns_converted, 2)
+            self.assertEqual(rep1.dropped_items.get("encrypted_reasoning"), 1)
+            self.assertEqual(rep1.dropped_items.get("tool_call"), 1)
+
+            parsed_claude = parse_claude(claude_out)
+            self.assertEqual(len(parsed_claude.turns), 2)
+            self.assertEqual(parsed_claude.turns[0].role, "user")
+            self.assertIn("Refactor parser", parsed_claude.turns[0].text)
+            self.assertEqual(parsed_claude.turns[1].role, "assistant")
+
+            # Convert original Claude fixture (with thinking_signature + tool_use) to Codex
+            claude_src = os.path.join(
+                roots.claude_dir, "-home-alice-work-demo", "claude-synth-001.jsonl"
+            )
+            codex_out = os.path.join(tmp, "from-claude.jsonl")
+            rep2 = convert_session("claude", "codex", claude_src, codex_out)
+            self.assertEqual(rep2.turns_converted, 2)
+            self.assertEqual(rep2.dropped_items.get("thinking_signature"), 1)
+            self.assertEqual(rep2.dropped_items.get("tool_call"), 1)
+
+            parsed_codex = parse_codex(codex_out)
+            self.assertEqual(len(parsed_codex.turns), 2)
+            self.assertIn("synthetic unit tests pass", parsed_codex.turns[1].text)
+
+
+class TestCliSmoke(SyntheticFixturesMixin, unittest.TestCase):
+    def test_cli_pack_restore_and_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            codex_src = os.path.join(
+                roots.codex_dir, "2026", "01", "15", "rollout-synth-001.jsonl"
+            )
+            bundle = os.path.join(tmp, "cli.tar.gz")
+            rc = cli_main(["pack", "codex", codex_src, "--out", bundle])
+            self.assertEqual(rc, 0)
+            rc = cli_main(
+                ["restore", bundle, "--target-dir", os.path.join(tmp, "restored"), "--dry-run"]
+            )
+            self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

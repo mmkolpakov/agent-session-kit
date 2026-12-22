@@ -1,0 +1,8 @@
+[Unit]
+Description=Periodic redacted coding-agent session backup (agent-session-kit)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=__BIN_DIR__/agent-session-kit backup --push
+Environment=GIT_TERMINAL_PROMPT=0

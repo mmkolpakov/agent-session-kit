@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-session-kit"
+version = "0.1.0"
+description = "Pack, restore, archive, hand off, and convert coding-agent sessions across Antigravity, Codex, and Claude Code."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Maksim Kolpakov", url = "https://github.com/mmkolpakov" }
+]
+dependencies = []
+
+[project.scripts]
+agent-session-kit = "agent_session_kit.cli:main"
+askit = "agent_session_kit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agent_session_kit*"]
