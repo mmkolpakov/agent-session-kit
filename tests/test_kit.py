@@ -294,6 +294,30 @@ class TestL1Bundle(SyntheticFixturesMixin, unittest.TestCase):
             with self.assertRaises(BundleError):
                 restore_bundle(evil_symlink, target_dir=os.path.join(tmp, "out2"))
 
+    def test_manifest_format_version_emitted_and_rejects_future_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            orig = os.path.join(tmp, "orig.tar.gz")
+            future = os.path.join(tmp, "future.tar.gz")
+            packed = pack_session("codex", "latest", orig, roots=roots)
+            self.assertEqual(packed.format_version, 1)
+
+            with tarfile.open(orig, "r:gz") as src, tarfile.open(future, "w:gz") as dst:
+                for m in src.getmembers():
+                    data = src.extractfile(m).read()
+                    if m.name == "manifest.json":
+                        obj = json.loads(data.decode("utf-8"))
+                        self.assertEqual(obj["format_version"], 1)
+                        obj["format_version"] = 99
+                        data = json.dumps(obj).encode("utf-8")
+                    info = tarfile.TarInfo(name=m.name)
+                    info.size = len(data)
+                    dst.addfile(info, io.BytesIO(data))
+
+            with self.assertRaises(BundleError) as ctx:
+                restore_bundle(future, target_dir=os.path.join(tmp, "out"))
+            self.assertIn("format_version", str(ctx.exception))
+
 
 class TestL2ArchiveAndHandoff(SyntheticFixturesMixin, unittest.TestCase):
     def test_backup_redacts_hardens_and_blocks_secrets_in_hook(self) -> None:

@@ -4,6 +4,32 @@ Zero-dependency Python 3.10+ toolkit to pack, restore, archive, hand off, and co
 
 ## Portability Levels
 
+```mermaid
+flowchart TD
+    subgraph P1["L1 · Machine-to-Machine"]
+        direction LR
+        Pack["pack<br/>on Machine A"]
+        Archive["Verified Archive<br/>.tar.gz + manifest.json<br/>sha256 · format_version"]
+        Restore["restore + path remap<br/>on Machine B"]
+        Pack --> Archive --> Restore
+    end
+
+    subgraph P2["L2 · Cross-Agent Archive & Handoff"]
+        direction LR
+        Backup["backup"]
+        PrivateGit["Redacted Markdown<br/>Private Git · 0700 · pre-commit secret hook"]
+        Handoff["handoff brief<br/>readable by any agent"]
+        Backup --> PrivateGit --> Handoff
+    end
+
+    subgraph P3["L3 · Experimental Convert"]
+        direction LR
+        Convert["convert<br/>Codex JSONL ↔ Claude JSONL"]
+        Loss["Explicit Loss Report<br/>what cannot be carried over"]
+        Convert --> Loss
+    end
+```
+
 Agent transcripts are not losslessly portable across tools. Provider-signed thinking blocks, encrypted reasoning payloads, and agent-specific tool-call schemas do not translate 1:1 across tools. `agent-session-kit` splits portability into three explicit levels:
 
 | Level | Commands | Scope | Fidelity | Limitations |
@@ -104,6 +130,15 @@ Default roots (all overridable via environment variables):
 ## Companion Repository
 
 For multi-provider local AI gateway routing (Bifrost) and cross-agent provider policy sync, see [bifrost-agent-kit](https://github.com/mmkolpakov/bifrost-agent-kit). `agent-session-kit` has no dependency on Bifrost.
+
+## v1.0 Stability and Extension Seams
+
+- **Frozen in v1.0:**
+  - **L1 bundle manifest (`manifest.json`):** `schema_version` (`1`), per-agent parser `format_version`, per-file `sha256`, and path-traversal/overwrite guards. Bundles created with a newer `format_version` fail closed on older clients instead of restoring broken transcripts silently.
+  - **L2 redacted Git archive & Markdown `handoff`:** durable cross-harness format (readable without Codex, Claude Code, or Antigravity).
+  - **Harness extension seam (`agent_session_kit/adapters.py`):** add new harnesses via an explicit root env var (`ASKIT_<HARNESS>_DIR`) plus `discover` and `parse` functions targeting the canonical IR.
+- **Outside v1.0 compatibility guarantees:**
+  - **L3 `convert` stays `experimental`:** pairwise native JSONL conversion cannot preserve provider-signed thinking blocks, encrypted reasoning, or harness-specific tool schemas; rely on L2 Markdown `handoff` when switching harnesses.
 
 ## Tests
 

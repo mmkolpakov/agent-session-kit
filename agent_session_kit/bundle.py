@@ -24,6 +24,11 @@ from .redact import redact_text
 
 MANIFEST_NAME = "manifest.json"
 SCHEMA_VERSION = 1
+PARSER_FORMAT_VERSIONS: dict[str, int] = {
+    "antigravity": 1,
+    "codex": 1,
+    "claude": 1,
+}
 TEXT_EXTENSIONS = {".jsonl", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}
 
 
@@ -39,6 +44,7 @@ class PackResult:
     files_packed: int
     total_bytes: int
     redacted: bool
+    format_version: int = 1
 
 
 @dataclass
@@ -48,6 +54,7 @@ class RestoreResult:
     dry_run: bool
     files_restored: list[str] = field(default_factory=list)
     remaps_applied: list[tuple[str, str]] = field(default_factory=list)
+    format_version: int = 1
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -176,8 +183,10 @@ def pack_session(
         payloads.append((arcname, raw, mtime))
         total_bytes += len(raw)
 
+    fmt_ver = PARSER_FORMAT_VERSIONS.get(agent, 1)
     manifest = {
         "schema_version": SCHEMA_VERSION,
+        "format_version": fmt_ver,
         "tool": "agent-session-kit",
         "agent": agent,
         "session_id": session_id,
@@ -216,6 +225,7 @@ def pack_session(
         files_packed=len(payloads),
         total_bytes=total_bytes,
         redacted=redact,
+        format_version=fmt_ver,
     )
 
 
@@ -295,6 +305,12 @@ def restore_bundle(
         agent = str(manifest.get("agent") or "")
         if agent not in SUPPORTED_AGENTS:
             raise BundleError(f"Unsupported agent in manifest: {agent!r}")
+        max_fmt = PARSER_FORMAT_VERSIONS.get(agent, 1)
+        fmt_ver = manifest.get("format_version", 1)
+        if not isinstance(fmt_ver, int) or isinstance(fmt_ver, bool) or fmt_ver < 1 or fmt_ver > max_fmt:
+            raise BundleError(
+                f"Unsupported {agent} parser format_version={fmt_ver!r} (max supported: {max_fmt})"
+            )
         session_id = str(manifest.get("session_id") or "")
         files_spec = manifest.get("files")
         if not isinstance(files_spec, list) or not files_spec:
@@ -392,4 +408,5 @@ def restore_bundle(
         dry_run=dry_run,
         files_restored=restored_paths,
         remaps_applied=remaps,
+        format_version=fmt_ver,
     )
