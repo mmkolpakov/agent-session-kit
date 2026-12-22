@@ -4,7 +4,7 @@ Zero-dependency Python 3.10+ toolkit to pack, restore, archive, hand off, and co
 
 ## Portability Levels
 
-Coding-agent transcripts are not identical under the hood. Provider-signed thinking blocks, encrypted reasoning payloads, and agent-specific tool-call schemas do not translate 1:1 across tools. `agent-session-kit` splits portability into three explicit levels:
+Agent transcripts are not losslessly portable across tools. Provider-signed thinking blocks, encrypted reasoning payloads, and agent-specific tool-call schemas do not translate 1:1 across tools. `agent-session-kit` splits portability into three explicit levels:
 
 | Level | Commands | Scope | Fidelity | Limitations |
 |---|---|---|---|---|
@@ -99,7 +99,7 @@ Default roots (all overridable via environment variables):
 ## Security Notes
 
 - Always keep your L2 backup remote **private**.
-- Regex redaction in L2 is a best-effort safety net, not a formal DLP guarantee. See [SECURITY.md](SECURITY.md) for the threat model, bundle encryption examples, and restore safety checks.
+- L2 redaction is regex-based and best-effort; treat it as hygiene, not a DLP control. See [SECURITY.md](SECURITY.md) for the threat model, bundle encryption examples, and restore safety checks.
 
 ## Companion Repository
 

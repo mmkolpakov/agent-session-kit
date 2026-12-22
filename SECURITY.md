@@ -9,7 +9,7 @@ Coding-agent transcripts often contain API keys, bearer tokens, private reposito
 - Keep your session backup repository **private**. Never push `backup` archives to a public remote.
 - `backup` enforces mode `0700` on the archive root, acquires a non-blocking `flock` lock, sets `GIT_TERMINAL_PROMPT=0`, and installs a `.git/hooks/pre-commit` scanner that rejects common secret patterns before commit.
 - Note that local `.git/hooks/pre-commit` hooks can be bypassed with `git commit --no-verify`. If you push to a remote, consider pairing it with a `pre-push` hook or server-side push protection.
-- Regex redaction is a safety net, not a formal guarantee. Custom tokens, high-entropy strings without known prefixes, or secrets split across lines can bypass pattern matching.
+- L2 redaction is regex-based and best-effort; treat it as hygiene, not a DLP control. Custom tokens, high-entropy strings without known prefixes, or secrets split across lines can bypass pattern matching.
 
 ## Bundle Transfer Safety (L1)
 
