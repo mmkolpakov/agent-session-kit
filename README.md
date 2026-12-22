@@ -135,12 +135,14 @@ For multi-provider local AI gateway routing (Bifrost) and cross-agent provider p
 
 ## Verified Portability Matrix
 
+Status legend: **`built-in`** = handled by `askit` directly (`L1`/`L2`/`L3`) · **`external`** = delegated to the harness's own CLI/plugin or upstream tool.
+
 | Source ↓ / Target → | Antigravity | Codex CLI (`0.178+`) | Claude Code (`2.1+`) | DeepSeek Harness (`dsh`) |
 |---|---|---|---|---|
-| **Antigravity** | **L1** `pack`/`restore` (live-verified) | **L3** `convert` + `codex exec resume` (**live-verified** `rc=0`) | **L3** `convert` (schema round-trip only; CLI not installed) | **L2** `handoff --out - \| dsh headless -` (**live-verified** `rc=0`) |
-| **Codex CLI** | **L2** `handoff` Markdown only | **L1** `pack`/`restore` (unit-tested) | **L3** `convert` (schema round-trip only; CLI not installed) | **L2** `handoff --out - \| dsh headless -` |
-| **Claude Code** | **L2** `handoff` Markdown only | **L3** `convert` + `codex exec resume` (**live-verified** `rc=0`) | **L1** `pack`/`restore` (unit-tested) | **L2** `handoff --out - \| dsh headless -` |
-| **DeepSeek Harness** | Out of scope (use `dsh-session-log-export`) | Out of scope (use `dsh-session-log-export` or upstream) | Out of scope (use `dsh-session-log-export` or upstream) | Native `dsh --session-id` |
+| **Antigravity** | `built-in` **L1** `pack`/`restore` *(live-verified)* | `built-in` **L3** `convert` + `codex exec resume` *(live-verified `rc=0`, experimental)* | `built-in` **L3** `convert` *(schema round-trip only; CLI absent, experimental)* | `built-in` **L2** `handoff --out -` → `dsh headless -` *(live-verified `rc=0`; `dsh` baseline Node `24.22.3+`)* |
+| **Codex CLI** | `built-in` **L2** `handoff` Markdown | `built-in` **L1** `pack`/`restore` *(unit-tested)* | `built-in` **L3** `convert` *(schema round-trip only; CLI absent, experimental)* | `built-in` **L2** `handoff --out -` → `dsh headless -` |
+| **Claude Code** | `built-in` **L2** `handoff` Markdown | `built-in` **L3** `convert` + `codex exec resume` *(live-verified `rc=0`, experimental)* | `built-in` **L1** `pack`/`restore` *(unit-tested)* | `built-in` **L2** `handoff --out -` → `dsh headless -` |
+| **DeepSeek Harness** | `external` (`dsh-session-log-export`) | `external` (`dsh-session-log-export` / upstream) | `external` (`dsh-session-log-export` / upstream) | `external` (native `dsh --session-id`) |
 
 ## Upstream Alternatives and Kill-Switch
 
