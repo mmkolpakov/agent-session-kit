@@ -8,7 +8,7 @@ import os
 import uuid
 from dataclasses import dataclass, field
 
-from .adapters import SessionIR, parse_session
+from .adapters import SessionIR, escape_claude_project_dir, parse_session
 from .redact import redact_text
 
 CONVERTIBLE_SOURCES = ("antigravity", "codex", "claude")
@@ -157,6 +157,12 @@ def convert_session(
     resume_hint = ""
     if target_agent == "claude":
         session_id, records = _emit_claude_records(ir, redact=redact)
+        eff_cwd = ir.cwd or os.getcwd()
+        escaped_cwd = escape_claude_project_dir(eff_cwd)
+        resume_hint = (
+            f"Place under ~/.claude/projects/{escaped_cwd}/{session_id}.jsonl and run "
+            f"(from {eff_cwd}): claude --resume {session_id}"
+        )
     else:
         session_id, records = _emit_codex_records(
             ir, redact=redact, model_provider=model_provider.strip()
@@ -180,10 +186,6 @@ def convert_session(
         "EXPERIMENTAL: text conversation turns are preserved, while agent-specific tool-call schemas, "
         "provider thinking signatures, and encrypted reasoning blocks are intentionally dropped.",
     ]
-    if target_agent == "claude":
-        warnings.append(
-            "Claude Code output is schema-aligned to on-disk JSONL; live `claude --resume` was not executed in this environment."
-        )
     if not ir.turns:
         warnings.append("Input transcript contained zero extractable user/assistant text turns.")
 

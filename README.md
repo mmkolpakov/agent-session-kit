@@ -36,7 +36,7 @@ Agent transcripts are not losslessly portable across tools. Provider-signed thin
 |---|---|---|---|---|
 | **L1 — Machine-to-Machine** | `pack`, `restore` | Same agent across machines (`Antigravity -> Antigravity`, `Codex -> Codex`, `Claude Code -> Claude Code`) | Raw native files + `manifest.json` (`sha256` per file) + optional `$HOME` / workspace path remap | Raw bundles are not redacted by default; encrypt before transferring over untrusted storage |
 | **L2 — Cross-Agent Archive & Handoff** | `backup`, `list`, `search`, `handoff` | Any agent to any agent via redacted Markdown digests in a private Git archive | Readable turns, metadata, and Antigravity Markdown artifacts; `0700` dir, `flock`, `pre-commit` secret hook | Not a native resume format; long turns are clipped to keep the Git archive compact |
-| **L3 — Format Convert (`experimental`)** | `convert` | `Antigravity / Codex / Claude Code -> Codex / Claude Code` JSONL via canonical IR | Text user/assistant turns preserved (`Codex 0.178+` live-verified with `codex exec resume`; Claude Code schema-aligned); prints explicit loss report + resume hint | Drops tool calls/results, provider `thinking_signature`, and encrypted reasoning blocks |
+| **L3 — Format Convert (`experimental`)** | `convert` | `Antigravity / Codex / Claude Code -> Codex / Claude Code` JSONL via canonical IR | Text user/assistant turns preserved (`Codex 0.178+` live-verified with `codex exec resume`; `Claude Code 2.1+` live-verified with `claude -p --resume`); prints explicit loss report + resume hint | Drops tool calls/results, provider `thinking_signature`, and encrypted reasoning blocks |
 
 ## Requirements
 
@@ -107,7 +107,7 @@ agent-session-kit convert antigravity codex \
   --out /tmp/converted-codex.jsonl
 ```
 
-The command prints a loss report listing dropped non-portable items (`tool_call`, `tool_result`, `thinking_signature`, `encrypted_reasoning`) and, for Codex targets, the exact `rollout-YYYY-MM-DDTHH-MM-SS-<session_id>.jsonl` placement hint for `codex exec resume`. For harnesses with strict versioned/compressed session stores such as DeepSeek Harness (`dsh`), rely on L2 Markdown `handoff` piped to stdin (`dsh headless -`) rather than synthetic JSONL rewriting.
+The command prints a loss report listing dropped non-portable items (`tool_call`, `tool_result`, `thinking_signature`, `encrypted_reasoning`) and the exact placement and resume hint (`rollout-...-<session_id>.jsonl` + `codex exec resume` for Codex, or `~/.claude/projects/<escaped_cwd>/<session_id>.jsonl` + `claude --resume` for Claude Code). For harnesses with strict versioned/compressed session stores such as DeepSeek Harness (`dsh`), rely on L2 Markdown `handoff` piped to stdin (`dsh headless -`) rather than synthetic JSONL rewriting.
 
 ### Diagnostics
 
@@ -139,8 +139,8 @@ Status legend: **`built-in`** = handled by `askit` directly (`L1`/`L2`/`L3`) · 
 
 | Source ↓ / Target → | Antigravity | Codex CLI (`0.178+`) | Claude Code (`2.1+`) | DeepSeek Harness (`dsh`) |
 |---|---|---|---|---|
-| **Antigravity** | `built-in` **L1** `pack`/`restore` *(live-verified)* | `built-in` **L3** `convert` + `codex exec resume` *(live-verified `rc=0`, experimental)* | `built-in` **L3** `convert` *(schema round-trip only; CLI absent, experimental)* | `built-in` **L2** `handoff --out -` → `dsh headless -` *(live-verified `rc=0`; `dsh` baseline Node `24.22.3+`)* |
-| **Codex CLI** | `built-in` **L2** `handoff` Markdown | `built-in` **L1** `pack`/`restore` *(unit-tested)* | `built-in` **L3** `convert` *(schema round-trip only; CLI absent, experimental)* | `built-in` **L2** `handoff --out -` → `dsh headless -` |
+| **Antigravity** | `built-in` **L1** `pack`/`restore` *(live-verified)* | `built-in` **L3** `convert` + `codex exec resume` *(live-verified `rc=0`, experimental)* | `built-in` **L3** `convert` + `claude -p --resume` *(live-verified `rc=0`, experimental)* | `built-in` **L2** `handoff --out -` → `dsh headless -` *(live-verified `rc=0`; `dsh` baseline Node `24.22.3+`)* |
+| **Codex CLI** | `built-in` **L2** `handoff` Markdown | `built-in` **L1** `pack`/`restore` *(unit-tested)* | `built-in` **L3** `convert` + `claude -p --resume` *(live-verified `rc=0`, experimental)* | `built-in` **L2** `handoff --out -` → `dsh headless -` |
 | **Claude Code** | `built-in` **L2** `handoff` Markdown | `built-in` **L3** `convert` + `codex exec resume` *(live-verified `rc=0`, experimental)* | `built-in` **L1** `pack`/`restore` *(unit-tested)* | `built-in` **L2** `handoff --out -` → `dsh headless -` |
 | **DeepSeek Harness** | `external` (`dsh-session-log-export`) | `external` (`dsh-session-log-export` / upstream) | `external` (`dsh-session-log-export` / upstream) | `external` (native `dsh --session-id`) |
 

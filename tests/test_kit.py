@@ -457,6 +457,8 @@ class TestL3Convert(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(cl_recs[0]["userType"], "external")
             self.assertNotIn("sk-synth1234567890abcdef", cl_recs[0]["message"]["content"][0]["text"])
             self.assertEqual(len(parse_claude(claude_out).turns), 2)
+            self.assertIn("~/.claude/projects/", rep_cl.resume_hint)
+            self.assertIn(f"claude --resume {rep_cl.session_id}", rep_cl.resume_hint)
 
     def test_parse_codex_0178_model_from_provenance_and_turn_context(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
