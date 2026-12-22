@@ -24,7 +24,7 @@ flowchart TD
 
     subgraph P3["L3 · Experimental Convert"]
         direction LR
-        Convert["convert<br/>Codex JSONL ↔ Claude JSONL"]
+        Convert["convert<br/>Antigravity / Codex / Claude → Codex / Claude"]
         Loss["Explicit Loss Report<br/>what cannot be carried over"]
         Convert --> Loss
     end
@@ -36,7 +36,7 @@ Agent transcripts are not losslessly portable across tools. Provider-signed thin
 |---|---|---|---|---|
 | **L1 — Machine-to-Machine** | `pack`, `restore` | Same agent across machines (`Antigravity -> Antigravity`, `Codex -> Codex`, `Claude Code -> Claude Code`) | Raw native files + `manifest.json` (`sha256` per file) + optional `$HOME` / workspace path remap | Raw bundles are not redacted by default; encrypt before transferring over untrusted storage |
 | **L2 — Cross-Agent Archive & Handoff** | `backup`, `list`, `search`, `handoff` | Any agent to any agent via redacted Markdown digests in a private Git archive | Readable turns, metadata, and Antigravity Markdown artifacts; `0700` dir, `flock`, `pre-commit` secret hook | Not a native resume format; long turns are clipped to keep the Git archive compact |
-| **L3 — Format Convert (`experimental`)** | `convert` | `Codex JSONL <-> Claude Code JSONL` via canonical IR | Text user/assistant turns preserved; prints an explicit loss report | Drops tool calls/results, provider `thinking_signature`, and encrypted reasoning blocks |
+| **L3 — Format Convert (`experimental`)** | `convert` | `Antigravity / Codex / Claude Code -> Codex / Claude Code` JSONL via canonical IR | Text user/assistant turns preserved (`Codex 0.178+` live-verified with `codex exec resume`; Claude Code schema-aligned); prints explicit loss report + resume hint | Drops tool calls/results, provider `thinking_signature`, and encrypted reasoning blocks |
 
 ## Requirements
 
@@ -91,21 +91,23 @@ agent-session-kit backup
 git -C ~/.local/share/ai-sessions-backup remote add origin git@github.com:<user>/<private-backup-repo>.git
 agent-session-kit backup --push
 
-# List, search, and export a compact handoff brief for another agent
+# List, search, and export a compact handoff brief for another agent (including DeepSeek Harness via stdin)
 agent-session-kit list --limit 15
 agent-session-kit search "migration"
 agent-session-kit handoff antigravity latest --turns 12 --out .ai/handoff/current.md
+agent-session-kit handoff antigravity latest --turns 12 --out - | dsh headless -
 ```
 
-### L3: Experimental JSONL conversion (`Codex <-> Claude Code`)
+### L3: Experimental JSONL conversion (`Antigravity / Codex / Claude -> Codex / Claude`)
 
 ```bash
-agent-session-kit convert codex claude \
-  ~/.codex/sessions/2026/12/22/rollout-example.jsonl \
-  --out /tmp/converted-claude.jsonl
+agent-session-kit convert antigravity codex \
+  ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl \
+  --max-turns 20 --model-provider bifrost \
+  --out /tmp/converted-codex.jsonl
 ```
 
-The command always prints a loss report listing dropped non-portable items (`tool_call`, `tool_result`, `thinking_signature`, `encrypted_reasoning`).
+The command prints a loss report listing dropped non-portable items (`tool_call`, `tool_result`, `thinking_signature`, `encrypted_reasoning`) and, for Codex targets, the exact `rollout-YYYY-MM-DDTHH-MM-SS-<session_id>.jsonl` placement hint for `codex exec resume`. For harnesses with strict versioned/compressed session stores such as DeepSeek Harness (`dsh`), rely on L2 Markdown `handoff` piped to stdin (`dsh headless -`) rather than synthetic JSONL rewriting.
 
 ### Diagnostics
 

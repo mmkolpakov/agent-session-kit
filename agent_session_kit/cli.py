@@ -19,7 +19,7 @@ from .archive import (
     search_archived_sessions,
 )
 from .bundle import BundleError, pack_session, restore_bundle
-from .convert import CONVERTIBLE_AGENTS, convert_session
+from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
@@ -133,11 +133,17 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         input_path=args.input,
         output_path=args.out,
         redact=args.redact,
+        max_turns=args.max_turns,
+        model_provider=args.model_provider,
     )
     print(
         f"[EXPERIMENTAL] Converted {report.source_agent} -> {report.target_agent}: "
         f"{report.turns_converted} turns written to {report.output_path}"
     )
+    if report.session_id:
+        print(f"  Session ID: {report.session_id}")
+    if report.resume_hint:
+        print(f"  Resume: {report.resume_hint}")
     if report.dropped_items:
         print("  Dropped non-portable items:")
         for kind, count in sorted(report.dropped_items.items()):
@@ -267,13 +273,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cv = sub.add_parser(
         "convert",
-        help="L3 (EXPERIMENTAL): best-effort JSONL conversion between Codex and Claude Code.",
+        help="L3 (EXPERIMENTAL): best-effort JSONL conversion (antigravity/codex/claude -> codex/claude).",
     )
-    p_cv.add_argument("source_agent", choices=CONVERTIBLE_AGENTS)
-    p_cv.add_argument("target_agent", choices=CONVERTIBLE_AGENTS)
+    p_cv.add_argument("source_agent", choices=CONVERTIBLE_SOURCES)
+    p_cv.add_argument("target_agent", choices=CONVERTIBLE_TARGETS)
     p_cv.add_argument("input", help="Source JSONL transcript file.")
     p_cv.add_argument("--out", required=True, help="Output JSONL path.")
     p_cv.add_argument("--redact", action="store_true", help="Redact secrets during conversion.")
+    p_cv.add_argument("--max-turns", type=int, default=None, help="Keep only the last N text turns.")
+    p_cv.add_argument(
+        "--model-provider",
+        default="bifrost",
+        help="Codex session_meta model_provider (default: 'bifrost'; pass '' to omit).",
+    )
     p_cv.set_defaults(func=_cmd_convert)
 
     p_doc = sub.add_parser("doctor", help="Check local session directories and archive hardening.")

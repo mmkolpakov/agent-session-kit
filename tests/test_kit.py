@@ -408,6 +408,55 @@ class TestL3Convert(SyntheticFixturesMixin, unittest.TestCase):
             parsed_codex = parse_codex(codex_out)
             self.assertEqual(len(parsed_codex.turns), 2)
             self.assertIn("synthetic unit tests pass", parsed_codex.turns[1].text)
+            self.assertTrue(rep2.session_id)
+            self.assertIn("codex exec resume", rep2.resume_hint)
+
+    def test_antigravity_to_codex_0178_and_claude_with_max_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            agy_src = os.path.join(
+                roots.antigravity_dir,
+                "conv-synth-001",
+                ".system_generated",
+                "logs",
+                "transcript.jsonl",
+            )
+            codex_out = os.path.join(tmp, "from-agy-codex.jsonl")
+            rep_cx = convert_session(
+                "antigravity",
+                "codex",
+                agy_src,
+                codex_out,
+                redact=True,
+                max_turns=1,
+                model_provider="bifrost",
+            )
+            self.assertEqual(rep_cx.turns_converted, 1)
+            self.assertEqual(rep_cx.dropped_items.get("earlier_turns_trimmed"), 1)
+            self.assertIn(rep_cx.session_id, rep_cx.resume_hint)
+
+            with open(codex_out, encoding="utf-8") as fh:
+                recs = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(recs[0]["type"], "session_meta")
+            self.assertEqual(recs[0]["ordinal"], 0)
+            meta = recs[0]["payload"]
+            self.assertEqual(meta["id"], rep_cx.session_id)
+            self.assertEqual(meta["session_id"], rep_cx.session_id)
+            self.assertEqual(meta["source"], "exec")
+            self.assertEqual(meta["originator"], "codex_exec")
+            self.assertEqual(meta["model_provider"], "bifrost")
+            self.assertEqual(recs[1]["ordinal"], 1)
+            self.assertEqual(recs[1]["type"], "response_item")
+            self.assertEqual(parse_codex(codex_out).turns[0].role, "assistant")
+
+            claude_out = os.path.join(tmp, "from-agy-claude.jsonl")
+            rep_cl = convert_session("antigravity", "claude", agy_src, claude_out, redact=True)
+            self.assertEqual(rep_cl.turns_converted, 2)
+            with open(claude_out, encoding="utf-8") as fh:
+                cl_recs = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(cl_recs[0]["userType"], "external")
+            self.assertNotIn("sk-synth1234567890abcdef", cl_recs[0]["message"]["content"][0]["text"])
+            self.assertEqual(len(parse_claude(claude_out).turns), 2)
 
 
 class TestCliSmoke(SyntheticFixturesMixin, unittest.TestCase):
