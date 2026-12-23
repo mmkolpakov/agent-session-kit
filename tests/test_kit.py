@@ -994,7 +994,7 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             for bad_ns in ("/abs/path", "bad:colon", "local/trail/", "local/../esc", "local/."):
                 with self.assertRaises(ValueError):
                     post_notice("Valid notice message text", path=np, namespace=bad_ns)
-            for bad_ttl in (float("nan"), float("inf"), -1.0):
+            for bad_ttl in (float("nan"), float("inf"), -1.0, 1e100):
                 with self.assertRaises(ValueError):
                     post_notice("Valid notice message text", path=np, ttl_hours=bad_ttl)
             # Non-local namespace human notice MUST fail closed without allowed_signers + SSH signature!
@@ -1172,6 +1172,33 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
                 )
             with self.assertRaises(ValueError):
                 list_notices(tampered_np)
+
+            # Nightly audit regression guards:
+            # 1) Valid JSON non-object lines (`null`, `[]`, `123`) in JSONL must not crash parsers
+            from agent_session_kit.adapters import parse_antigravity, parse_claude, parse_codex
+            for parser_fn in (parse_antigravity, parse_codex, parse_claude):
+                bad_jl = os.path.join(tmp, f"nonobj_{parser_fn.__name__}.jsonl")
+                with open(bad_jl, "w", encoding="utf-8") as fh:
+                    fh.write('null\n[1, 2]\n"bare string"\n123\n')
+                ir = parser_fn(bad_jl)
+                self.assertEqual(ir.dropped_items.get("non_object_jsonl_line"), 4)
+
+            # 2) install_pre_commit_hook supports git worktree where `.git` is a file (`gitdir: ...`)
+            #    AND blocks `env_secret_assignment` (e.g. MY_API_KEY='...')
+            from agent_session_kit.redact import install_pre_commit_hook
+            wt_real_git = os.path.join(tmp, "main_repo", ".git", "worktrees", "wt1")
+            os.makedirs(wt_real_git, exist_ok=True)
+            os.makedirs(os.path.join(tmp, "main_repo", ".git", "hooks"), exist_ok=True)
+            with open(os.path.join(wt_real_git, "commondir"), "w", encoding="utf-8") as fh:
+                fh.write("../..\n")
+            wt_dir = os.path.join(tmp, "wt1")
+            os.makedirs(wt_dir, exist_ok=True)
+            with open(os.path.join(wt_dir, ".git"), "w", encoding="utf-8") as fh:
+                fh.write(f"gitdir: {wt_real_git}\n")
+            hp = install_pre_commit_hook(wt_dir)
+            self.assertTrue(os.path.isfile(hp))
+            with open(hp, encoding="utf-8") as fh:
+                self.assertIn("env_secret_assignment", fh.read())
 
 
 if __name__ == "__main__":

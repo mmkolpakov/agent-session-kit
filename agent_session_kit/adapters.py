@@ -118,6 +118,9 @@ def parse_antigravity(path: str) -> SessionIR:
             except json.JSONDecodeError:
                 ir.note_dropped("malformed_jsonl_line")
                 continue
+            if not isinstance(obj, dict):
+                ir.note_dropped("non_object_jsonl_line")
+                continue
             rtype = obj.get("type")
             ts = str(obj.get("created_at") or obj.get("timestamp") or "")
             if rtype == "USER_INPUT":
@@ -159,6 +162,9 @@ def parse_codex(path: str) -> SessionIR:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
                 ir.note_dropped("malformed_jsonl_line")
+                continue
+            if not isinstance(obj, dict):
+                ir.note_dropped("non_object_jsonl_line")
                 continue
             rtype = obj.get("type")
             ts = str(obj.get("timestamp") or "")
@@ -250,6 +256,9 @@ def parse_claude(path: str) -> SessionIR:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
                 ir.note_dropped("malformed_jsonl_line")
+                continue
+            if not isinstance(obj, dict):
+                ir.note_dropped("non_object_jsonl_line")
                 continue
             if obj.get("cwd") and not ir.cwd:
                 ir.cwd = str(obj["cwd"])

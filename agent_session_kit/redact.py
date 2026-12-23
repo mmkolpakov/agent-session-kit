@@ -106,6 +106,7 @@ PATTERNS = [
     ("slack_token", re.compile(r"\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b")),
     ("provider_prefixed_key", re.compile(r"\\b(?:jet|qx)_[A-Za-z0-9_-]{12,}\\b")),
     ("bearer_token", re.compile(r"(?i)Bearer\\s+(?!\\[REDACTED)[A-Za-z0-9._~+/=-]{20,}")),
+    ("env_secret_assignment", re.compile(r"(?i)\\b[A-Z][A-Z0-9_]{1,40}_(?:API_KEY|ACCESS_KEY|SECRET_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|TOKEN|PASSWORD|SECRET)\\s*[=:]\\s*[\\\"']?(?!\\[REDACTED|<|\\$\\{?)[A-Za-z0-9._~+/=-]{12,}")),
 ]
 
 diff = subprocess.run(
@@ -135,9 +136,31 @@ sys.exit(0)
 """
 
 
+def _resolve_git_hooks_dir(repo_dir: str) -> str:
+    """Resolve the git hooks directory for standard repos, git worktrees, and submodules."""
+    dot_git = os.path.join(repo_dir, ".git")
+    if os.path.isfile(dot_git):
+        with open(dot_git, encoding="utf-8") as fh:
+            first = fh.readline().strip()
+        if first.startswith("gitdir:"):
+            gdir = first.split(":", 1)[1].strip()
+            if not os.path.isabs(gdir):
+                gdir = os.path.normpath(os.path.join(repo_dir, gdir))
+            commondir_file = os.path.join(gdir, "commondir")
+            if os.path.isfile(commondir_file):
+                with open(commondir_file, encoding="utf-8") as cfh:
+                    cdir = cfh.readline().strip()
+                if cdir:
+                    if not os.path.isabs(cdir):
+                        cdir = os.path.normpath(os.path.join(gdir, cdir))
+                    return os.path.join(cdir, "hooks")
+            return os.path.join(gdir, "hooks")
+    return os.path.join(dot_git, "hooks")
+
+
 def install_pre_commit_hook(repo_dir: str, overwrite: bool = False) -> str:
     """Install executable `.git/hooks/pre-commit` secret scanner into `repo_dir`."""
-    hooks_dir = os.path.join(repo_dir, ".git", "hooks")
+    hooks_dir = _resolve_git_hooks_dir(repo_dir)
     os.makedirs(hooks_dir, exist_ok=True)
     hook_path = os.path.join(hooks_dir, "pre-commit")
     if not overwrite and os.path.exists(hook_path):

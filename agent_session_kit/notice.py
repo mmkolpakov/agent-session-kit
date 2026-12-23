@@ -38,6 +38,7 @@ AUTHORITIES = ("agent", "human")
 DEFAULT_NAMESPACE = "local/default"
 DEFAULT_TTL_HOURS = 72.0
 MAX_AGENT_TTL_HOURS = 168.0
+MAX_HUMAN_TTL_HOURS = 87600.0  # 10 years; prevents timedelta OverflowError on huge floats
 _NS_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,63}$")
 _WS_RE = re.compile(r"\s+")
 
@@ -211,8 +212,8 @@ def post_notice(
             f"authority='agent' may only post {AGENT_ALLOWED_TAGS}; "
             f"tag={tag_l!r} requires --authority human (non-expanding authority)."
         )
-    if not math.isfinite(ttl_hours) or ttl_hours < 0:
-        raise ValueError("ttl_hours must be finite and >= 0.")
+    if not math.isfinite(ttl_hours) or ttl_hours < 0 or ttl_hours > MAX_HUMAN_TTL_HOURS:
+        raise ValueError(f"ttl_hours must be finite and in [0, {MAX_HUMAN_TTL_HOURS:g}].")
     if auth_l == "agent" and (ttl_hours == 0 or ttl_hours > MAX_AGENT_TTL_HOURS):
         raise ValueError(
             f"authority='agent' requires a finite ttl_hours in (0, {MAX_AGENT_TTL_HOURS:g}] (got {ttl_hours})."
