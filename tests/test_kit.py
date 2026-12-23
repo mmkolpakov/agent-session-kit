@@ -871,5 +871,130 @@ class TestLedgerAndRollover(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(rc_err, 1)
 
 
+class TestCycleConvergenceAndNotices(unittest.TestCase):
+    def test_cycle_continue_converged_oscillation_regression_stuck_and_irreversible(self) -> None:
+        from agent_session_kit.cycle import (
+            format_cycle_status,
+            load_cycle_state,
+            record_cycle,
+            reset_cycle_state,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = os.path.join(tmp, "cycle.json")
+            art = os.path.join(tmp, "draft.txt")
+            # Cycle 1: initial defects -> CONTINUE
+            with open(art, "w", encoding="utf-8") as fh:
+                fh.write("version A\n")
+            c1 = record_cycle(cp, artifact_path=art, defects=["d1", "d2"], oracle_exit=0)
+            self.assertEqual(c1["decision"], "CONTINUE")
+            self.assertEqual(stat.S_IMODE(os.stat(cp).st_mode), 0o600)
+
+            # Cycle 2: fixed d1, only d2 left -> CONTINUE (can keep running past Cycle 2!)
+            with open(art, "w", encoding="utf-8") as fh:
+                fh.write("version B\n")
+            c2 = record_cycle(cp, artifact_path=art, defects=["d2"], oracle_exit=0)
+            self.assertEqual(c2["decision"], "CONTINUE")
+            self.assertEqual(c2["fixed_since_prev"], ["d1"])
+
+            # Cycle 3: same exact state as Cycle 2 with open defect d2 -> EXCEPTION (stalled plateau, NEVER CONVERGED!)
+            c3 = record_cycle(cp, artifact_path=art, defects=["d2"], oracle_exit=0)
+            self.assertEqual(c3["decision"], "EXCEPTION")
+            self.assertEqual(c3["reason"], "stalled_plateau_with_open_defects")
+
+            # Cycle 4: reverts to Cycle 1 state -> EXCEPTION (A->B->A oscillation)
+            with open(art, "w", encoding="utf-8") as fh:
+                fh.write("version A\n")
+            c4 = record_cycle(cp, artifact_path=art, defects=["d1", "d2"], oracle_exit=0)
+            self.assertEqual(c4["decision"], "EXCEPTION")
+            self.assertIn("oscillation", c4["reason"])
+
+            # Cycle 5: green -> red oracle regression -> EXCEPTION
+            with open(art, "w", encoding="utf-8") as fh:
+                fh.write("version C\n")
+            c5 = record_cycle(cp, artifact_path=art, defects=["d2"], oracle_exit=1, oracle_stderr="AssertionError: x")
+            self.assertEqual(c5["decision"], "EXCEPTION")
+            self.assertIn("regression", c5["reason"])
+
+            # Red-oracle plateau (2 identical failing cycles) must NEVER return CONVERGED
+            cp_red = os.path.join(tmp, "red_plateau.json")
+            r1 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
+            r2 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
+            r3 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
+            self.assertEqual(r1["decision"], "CONTINUE")
+            self.assertEqual(r2["decision"], "EXCEPTION")
+            self.assertEqual(r2["reason"], "stuck_no_progress_red_oracle")
+            # 3 consecutive identical states must NOT be mislabeled as oscillation
+            self.assertEqual(r3["decision"], "EXCEPTION")
+            self.assertNotIn("oscillation", r3["reason"])
+
+            # Stuck oracle stderr repeated 3x -> EXCEPTION (stuck_oracle)
+            cp2 = os.path.join(tmp, "stuck.json")
+            s1 = record_cycle(cp2, artifact_hash="h1", defects=["e1"], oracle_exit=1, oracle_stderr="boom line 7")
+            s2 = record_cycle(cp2, artifact_hash="h2", defects=["e1"], oracle_exit=1, oracle_stderr="boom   line 7")
+            s3 = record_cycle(cp2, artifact_hash="h3", defects=["e1"], oracle_exit=1, oracle_stderr="boom line 7")
+            self.assertEqual((s1["decision"], s2["decision"], s3["decision"]), ("CONTINUE", "CONTINUE", "EXCEPTION"))
+            self.assertIn("stuck_oracle", s3["reason"])
+
+            # Clean green zero defects -> CONVERGED; irreversible -> EXCEPTION
+            s4 = record_cycle(cp2, artifact_hash="h4", defects=[], oracle_exit=0)
+            self.assertEqual(s4["decision"], "CONVERGED")
+            s5 = record_cycle(cp2, artifact_hash="h5", defects=[], oracle_exit=0, irreversible=True)
+            self.assertEqual(s5["decision"], "EXCEPTION")
+            self.assertIn("irreversible", s5["reason"])
+
+            # CLI + status + reset
+            self.assertIn("decision=EXCEPTION", format_cycle_status(cp2))
+            self.assertEqual(cli_main(["cycle", "--file", cp2, "status"]), 0)
+            reset_cycle_state(cp2)
+            self.assertEqual(load_cycle_state(cp2)["cycles"], [])
+
+    def test_cross_session_notices_dedup_redaction_and_handoff_injection(self) -> None:
+        from agent_session_kit.notice import format_notices_markdown, list_notices, post_notice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            np = os.path.join(tmp, "notices.json")
+            n1 = post_notice(
+                "Released bifrost-agent-kit v1.5.0 token sk-secretNotice1234567890abcd",
+                path=np,
+                tag="release",
+                source="bifrost-agent-kit",
+                ref="v1.5.0",
+            )
+            self.assertEqual(stat.S_IMODE(os.stat(np).st_mode), 0o600)
+            self.assertNotIn("sk-secretNotice1234567890abcd", n1["message"])
+            self.assertIn("[REDACTED_SK]", n1["message"])
+            # Duplicate normalized message updates in place rather than duplicating
+            n2 = post_notice(
+                "  Released   bifrost-agent-kit v1.5.0 token sk-secretNotice1234567890abcd ",
+                path=np,
+                tag="release",
+            )
+            self.assertEqual(n1["id"], n2["id"])
+            self.assertEqual(len(list_notices(np)), 1)
+            self.assertIn("**[RELEASE]**", format_notices_markdown(np))
+
+            # Blind packs MUST reject cross-session notices (no Author Plane decision leakage)
+            g = os.path.join(tmp, "world.md")
+            with open(g, "w", encoding="utf-8") as fh:
+                fh.write("# World Standard\n")
+            with self.assertRaises(ValueError):
+                build_handoff_markdown(view="blind", grounding_path=g, notices_path=np)
+
+            # Author handoff injects shared cross-session notices cleanly
+            roots = SyntheticFixturesMixin()._create_roots(tmp)
+            archive_dir = os.path.join(tmp, "archive")
+            run_backup(archive_dir, roots=roots, push=False)
+            _ref, md = build_handoff_markdown(
+                "codex", "latest", repo_dir=archive_dir, refresh=False, notices_path=np
+            )
+            self.assertIn("## Shared Cross-Session Notices", md)
+            self.assertIn("bifrost-agent-kit v1.5.0", md)
+
+            # CLI smoke
+            self.assertEqual(cli_main(["notice", "--file", np, "post", "Switch all roles to high effort", "--tag", "policy"]), 0)
+            self.assertEqual(cli_main(["notice", "--file", np, "list", "--limit", "5"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -403,6 +403,7 @@ def build_handoff_markdown(
     view: str = "author",
     grounding_path: str | None = None,
     artifact_path: str | None = None,
+    notices_path: str | None = None,
 ) -> tuple[str, str]:
     """Return `(source_ref, handoff_markdown)` for author or blind-review handoff."""
     view_l = view.strip().lower()
@@ -410,6 +411,11 @@ def build_handoff_markdown(
         raise ValueError(f"Invalid handoff view {view!r}; expected one of {', '.join(HANDOFF_VIEWS)}")
 
     if view_l == "blind":
+        if notices_path:
+            raise ValueError(
+                "Cross-session notices cannot be attached to --view blind packs "
+                "(notices may leak Author Plane verdicts; use --view author instead)."
+            )
         from .ledger import WORLD_SCOPE, format_rollover_index, load_ledger
 
         has_world_ledger = False
@@ -522,6 +528,19 @@ def build_handoff_markdown(
             "---",
             "",
         ])
+    if notices_path:
+        from .notice import format_notices_markdown
+
+        n_md = format_notices_markdown(notices_path, limit=8).rstrip()
+        if n_md:
+            brief.extend([
+                "## Shared Cross-Session Notices",
+                "",
+                n_md,
+                "",
+                "---",
+                "",
+            ])
     brief.extend([
         header,
         "",

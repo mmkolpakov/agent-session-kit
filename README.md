@@ -107,6 +107,15 @@ agent-session-kit ledger --file .ai/ledger.json add "Slide 4 math mismatch spott
 agent-session-kit ledger --file .ai/ledger.json add "Approach X broke ABI" --refuted --reason "Changed MetaSerializer.serialName" --oracle-hash "sha256:abc123"
 agent-session-kit ledger --file .ai/ledger.json index
 agent-session-kit ledger --file .ai/ledger.json index --scope world_grounding
+
+# Track autonomous loop convergence & oscillation (Management-by-Exception, no artificial fixed cycle caps)
+agent-session-kit cycle --file .ai/cycle.json record --artifact docs/draft.md --defects d1,d2 --oracle-exit 0
+agent-session-kit cycle --file .ai/cycle.json status
+
+# Broadcast cross-session releases/decisions (eliminates manual copy-paste across parallel chats)
+agent-session-kit notice post "Released bifrost-agent-kit v1.5.0 with stateful thread_id caching" --tag release --source bifrost-agent-kit
+agent-session-kit notice list --limit 5
+agent-session-kit handoff antigravity latest --turns 12 --notices --out .ai/handoff/current.md
 ```
 
 > **Blind to Author ≠ Blind to World:** `--view blind` strips author rationale and transcript turns while requiring external world grounding (`--grounding` or `ACTIVE` `--scope world_grounding` facts). Entries with `--source synthetic_audience` are hard-capped at `OBSERVED`, blocked from writing to `--scope world_grounding`, and tagged `[SYNTHETIC · NOT EVIDENCE]` until promoted with evidence by `--source oracle` or `--source human`.

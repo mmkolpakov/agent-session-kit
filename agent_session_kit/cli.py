@@ -22,6 +22,13 @@ from .archive import (
 )
 from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
+from .cycle import (
+    DEFAULT_CYCLE_PATH,
+    format_cycle_status,
+    load_cycle_state,
+    record_cycle,
+    reset_cycle_state,
+)
 from .ledger import (
     DEFAULT_LEDGER_PATH,
     DEFAULT_SCOPE,
@@ -33,6 +40,13 @@ from .ledger import (
     format_rollover_index,
     load_ledger,
     refute_entry,
+)
+from .notice import (
+    DEFAULT_NOTICES_PATH,
+    NOTICE_TAGS,
+    format_notices_markdown,
+    list_notices,
+    post_notice,
 )
 
 
@@ -132,6 +146,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         view=args.view,
         grounding_path=args.grounding,
         artifact_path=args.artifact,
+        notices_path=args.notices,
     )
     if args.out == "-":
         sys.stdout.write(md)
@@ -232,6 +247,69 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
             sys.stdout.write(format_rollover_index(args.file, max_facts=100, scope=args.scope))
         return 0
     raise ValueError(f"Unknown ledger command: {act}")
+
+
+def _cmd_cycle(args: argparse.Namespace) -> int:
+    act = args.cycle_cmd
+    if act == "record":
+        defects = [d.strip() for d in (args.defects or "").split(",") if d.strip()]
+        entry = record_cycle(
+            args.file,
+            artifact_path=args.artifact,
+            artifact_hash=args.artifact_hash,
+            defects=defects,
+            oracle_exit=args.oracle_exit,
+            oracle_stderr=args.oracle_stderr or "",
+            irreversible=args.irreversible,
+            note=args.note or "",
+        )
+        if args.json:
+            print(json.dumps(entry, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[{entry['decision']}] cycle={entry['cycle']} reason={entry['reason']} "
+                f"art={entry['artifact_hash']} defects={len(entry['defects'])} oracle={entry['oracle_exit']}"
+            )
+        return 0
+    if act == "status":
+        if args.json:
+            print(json.dumps(load_cycle_state(args.file), indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(format_cycle_status(args.file))
+        return 0
+    if act == "reset":
+        p = reset_cycle_state(args.file)
+        print(f"Reset cycle tracker: {p}")
+        return 0
+    raise ValueError(f"Unknown cycle command: {act}")
+
+
+def _cmd_notice(args: argparse.Namespace) -> int:
+    act = args.notice_cmd
+    if act == "post":
+        rec = post_notice(
+            args.message,
+            path=args.file,
+            tag=args.tag,
+            source=args.source or "",
+            ref=args.ref or "",
+        )
+        if args.json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            print(f"[{rec['tag'].upper()}] {rec['id']}: {rec['message']}")
+        return 0
+    if act == "list":
+        if args.json:
+            print(json.dumps(list_notices(args.file, limit=args.limit, tag=args.tag), indent=2, ensure_ascii=False))
+        else:
+            md = format_notices_markdown(args.file, limit=args.limit, tag=args.tag)
+            if md:
+                sys.stdout.write(md)
+            else:
+                print(f"No notices found in {args.file}.")
+        return 0
+    raise ValueError(f"Unknown notice command: {act}")
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -352,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--view", choices=HANDOFF_VIEWS, default="author", help="author (default) or blind (strips author turns; requires world grounding).")
     p_ho.add_argument("--grounding", default=None, help="Optional World / Audience Grounding Pack file to include (redacted + hashed).")
     p_ho.add_argument("--artifact", default=None, help="Optional target artifact file under review (redacted + hashed).")
+    p_ho.add_argument("--notices", nargs="?", const=DEFAULT_NOTICES_PATH, default=None, help=f"Include shared cross-session notices (default path: {DEFAULT_NOTICES_PATH}).")
     p_ho.set_defaults(func=_cmd_handoff)
 
     p_led = sub.add_parser(
@@ -393,6 +472,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls2.add_argument("--scope", choices=SCOPES, default=None, help="Optional filter: author_internal or world_grounding.")
     p_ls2.add_argument("--json", action="store_true")
     p_ls2.set_defaults(func=_cmd_ledger)
+
+    p_cy = sub.add_parser(
+        "cycle",
+        help="L2: data-driven convergence & oscillation tracker (CONTINUE | CONVERGED | EXCEPTION).",
+    )
+    p_cy.add_argument("--file", default=DEFAULT_CYCLE_PATH, help=f"Cycle state JSON path (default: {DEFAULT_CYCLE_PATH}).")
+    cy_sub = p_cy.add_subparsers(dest="cycle_cmd", required=True)
+
+    p_cr = cy_sub.add_parser("record", help="Record an iteration and compute CONTINUE | CONVERGED | EXCEPTION.")
+    p_cr.add_argument("--artifact", default=None, help="Path to artifact file to SHA-256 hash.")
+    p_cr.add_argument("--artifact-hash", default=None, help="Explicit artifact hash/commit SHA (alternative to --artifact).")
+    p_cr.add_argument("--defects", default="", help="Comma-separated open verifiable defect IDs.")
+    p_cr.add_argument("--oracle-exit", type=int, default=0, help="Deterministic oracle exit code (0 = pass).")
+    p_cr.add_argument("--oracle-stderr", default="", help="Optional oracle stderr snippet for stuck-error detection.")
+    p_cr.add_argument("--irreversible", action="store_true", help="Flag an irreversible action requiring human GO.")
+    p_cr.add_argument("--note", default="")
+    p_cr.add_argument("--json", action="store_true")
+    p_cr.set_defaults(func=_cmd_cycle)
+
+    p_cs = cy_sub.add_parser("status", help="Show recent cycle history and current convergence state.")
+    p_cs.add_argument("--json", action="store_true")
+    p_cs.set_defaults(func=_cmd_cycle)
+
+    p_cx = cy_sub.add_parser("reset", help="Reset cycle state file.")
+    p_cx.set_defaults(func=_cmd_cycle)
+
+    p_no = sub.add_parser(
+        "notice",
+        help="L2: shared cross-session decisions & release notices feed (eliminates manual copy-paste).",
+    )
+    p_no.add_argument("--file", default=DEFAULT_NOTICES_PATH, help=f"Shared notices JSON path (default: {DEFAULT_NOTICES_PATH}).")
+    no_sub = p_no.add_subparsers(dest="notice_cmd", required=True)
+
+    p_np = no_sub.add_parser("post", help="Post a deduplicated cross-session release/decision notice.")
+    p_np.add_argument("message", help="Concise notice text (secrets are automatically redacted).")
+    p_np.add_argument("--tag", choices=NOTICE_TAGS, default="decision")
+    p_np.add_argument("--source", default="", help="Origin repo/session label.")
+    p_np.add_argument("--ref", default="", help="Optional commit/release URL or file path.")
+    p_np.add_argument("--json", action="store_true")
+    p_np.set_defaults(func=_cmd_notice)
+
+    p_nl = no_sub.add_parser("list", help="List recent cross-session notices.")
+    p_nl.add_argument("--limit", type=int, default=10)
+    p_nl.add_argument("--tag", choices=NOTICE_TAGS, default=None)
+    p_nl.add_argument("--json", action="store_true")
+    p_nl.set_defaults(func=_cmd_notice)
 
     p_cv = sub.add_parser(
         "convert",
