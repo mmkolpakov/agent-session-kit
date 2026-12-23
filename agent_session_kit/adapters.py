@@ -10,7 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-SUPPORTED_AGENTS = ("antigravity", "codex", "claude")
+SUPPORTED_AGENTS = ("antigravity", "codex", "claude", "qwen", "gigacode")
+QWEN_FAMILY_AGENTS = ("qwen", "gigacode")
 
 
 @dataclass
@@ -30,6 +31,16 @@ class SourceRoots:
     claude_dir: str = field(
         default_factory=lambda: os.path.expanduser(
             os.environ.get("ASKIT_CLAUDE_DIR", "~/.claude/projects")
+        )
+    )
+    qwen_dir: str = field(
+        default_factory=lambda: os.path.expanduser(
+            os.environ.get("ASKIT_QWEN_DIR", "~/.qwen/projects")
+        )
+    )
+    gigacode_dir: str = field(
+        default_factory=lambda: os.path.expanduser(
+            os.environ.get("ASKIT_GIGACODE_DIR", "~/.gigacode/projects")
         )
     )
 
@@ -115,7 +126,7 @@ def parse_antigravity(path: str) -> SessionIR:
                 continue
             try:
                 obj = json.loads(raw)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 ir.note_dropped("malformed_jsonl_line")
                 continue
             if not isinstance(obj, dict):
@@ -160,7 +171,7 @@ def parse_codex(path: str) -> SessionIR:
                 continue
             try:
                 obj = json.loads(raw)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 ir.note_dropped("malformed_jsonl_line")
                 continue
             if not isinstance(obj, dict):
@@ -254,7 +265,7 @@ def parse_claude(path: str) -> SessionIR:
                 continue
             try:
                 obj = json.loads(raw)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 ir.note_dropped("malformed_jsonl_line")
                 continue
             if not isinstance(obj, dict):
@@ -304,6 +315,190 @@ def parse_claude(path: str) -> SessionIR:
     return ir
 
 
+def _extract_qwen_parts_text(parts: Any, ir: SessionIR) -> str:
+    """Extract visible text from Qwen/GigaCode `message.parts`, tracking dropped thoughts & tools."""
+    if not isinstance(parts, list):
+        return ""
+    chunks: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            chunks.append(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            ir.note_dropped("thought_block")
+            continue
+        if "functionCall" in part:
+            ir.note_dropped("tool_call")
+            continue
+        if "functionResponse" in part:
+            ir.note_dropped("tool_result")
+            continue
+        txt = part.get("text")
+        if isinstance(txt, str):
+            chunks.append(txt)
+    return "\n".join(chunks)
+
+
+def _resolve_qwen_active_chain(records: list[dict[str, Any]], ir: SessionIR) -> list[dict[str, Any]]:
+    """Resolve the active linear branch from a Qwen/GigaCode `uuid`/`parentUuid` tree.
+
+    Walks through ALL record types (including `tool_result` and `system`) so tool turns never
+    sever the chain. Falls back safely to file order with a diagnostic counter if records lack
+    UUIDs, contain duplicate UUIDs, cycles, or dangling parent links.
+    """
+    if not records:
+        return []
+    uuid_records = [r for r in records if isinstance(r.get("uuid"), str) and r["uuid"].strip()]
+    if not uuid_records:
+        return records
+
+    by_uuid: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        u = rec.get("uuid")
+        if not isinstance(u, str) or not u.strip():
+            # Mixed records with/without UUIDs -> keep file order safely
+            ir.note_dropped("tree_fallback_file_order")
+            return records
+        if u in by_uuid:
+            ir.note_dropped("tree_fallback_duplicate_uuid")
+            return records
+        by_uuid[u] = rec
+
+    # Pick the latest user/assistant leaf in append-only file order.
+    leaf: dict[str, Any] | None = None
+    for rec in reversed(records):
+        if rec.get("type") in ("user", "assistant"):
+            leaf = rec
+            break
+    if leaf is None:
+        return records
+
+    chain_rev: list[dict[str, Any]] = []
+    visited: set[str] = set()
+    curr: dict[str, Any] | None = leaf
+    while curr is not None:
+        cu = curr["uuid"]
+        if cu in visited:
+            ir.note_dropped("tree_fallback_cycle")
+            return records
+        visited.add(cu)
+        chain_rev.append(curr)
+        pu = curr.get("parentUuid")
+        if pu is None or pu == "":
+            break
+        if not isinstance(pu, str) or pu not in by_uuid:
+            ir.note_dropped("tree_fallback_dangling_parent")
+            return records
+        curr = by_uuid[pu]
+
+    if len(chain_rev) < len(records):
+        ir.note_dropped("branched_record", len(records) - len(chain_rev))
+    chain_rev.reverse()
+    return chain_rev
+
+
+def parse_qwen_family(path: str, *, agent: str = "qwen") -> SessionIR:
+    """Parse a Qwen Code CLI or GigaCode CLI `chats/<sessionId>.jsonl` into canonical SessionIR."""
+    base = os.path.splitext(os.path.basename(path))[0]
+    updated, month = _mtime_parts(path)
+    ir = SessionIR(
+        agent=agent,
+        session_id=base,
+        updated_utc=updated,
+        month=month,
+        source_path=path,
+    )
+    raw_records: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, RecursionError):
+                ir.note_dropped("malformed_jsonl_line")
+                continue
+            if not isinstance(obj, dict):
+                ir.note_dropped("non_object_jsonl_line")
+                continue
+            raw_records.append(obj)
+
+    active = _resolve_qwen_active_chain(raw_records, ir)
+    for obj in active:
+        # Session-level metadata (either on ChatRecord lines or header line)
+        if not ir.cwd:
+            cwd_val = obj.get("cwd") or obj.get("projectRoot")
+            if isinstance(cwd_val, str) and cwd_val.strip():
+                ir.cwd = cwd_val.strip()
+        if not ir.git_branch:
+            gb = obj.get("gitBranch")
+            if not gb and isinstance(obj.get("gitMetadata"), dict):
+                gb = obj["gitMetadata"].get("branch")
+            if isinstance(gb, str) and gb.strip():
+                ir.git_branch = gb.strip()
+        sid = obj.get("sessionId") or obj.get("id")
+        if isinstance(sid, str) and sid.strip() and ir.session_id == base:
+            ir.session_id = sid.strip()
+        rec_model = str(obj.get("model") or "")
+        if rec_model:
+            ir.model = rec_model
+
+        rtype = obj.get("type")
+        ts = str(obj.get("timestamp") or "")
+        if rtype in ("user", "assistant"):
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            m_model = str(msg.get("model") or rec_model or "")
+            if m_model:
+                ir.model = m_model
+            if "parts" in msg:
+                txt = _extract_qwen_parts_text(msg.get("parts"), ir).strip()
+            elif "content" in msg:
+                txt = _extract_text(msg.get("content")).strip()
+            else:
+                txt = _extract_text(obj.get("content")).strip()
+            if txt:
+                ir.turns.append(
+                    Turn(
+                        role="user" if rtype == "user" else "assistant",
+                        text=txt,
+                        timestamp=ts,
+                        model=m_model if rtype == "assistant" else "",
+                    )
+                )
+        elif rtype == "tool_result":
+            ir.note_dropped("tool_result")
+        elif rtype == "system":
+            subtype = str(obj.get("subtype") or "system")
+            ir.note_dropped(f"{agent}_system:{subtype}")
+        elif not rtype and obj.get("role") in ("user", "assistant", "model"):
+            # Flat ChatRecord export variant (`{"role": "user"|"assistant"|"model", "content": ...}`)
+            role_norm = "user" if obj["role"] == "user" else "assistant"
+            txt = _extract_text(obj.get("content")).strip()
+            if txt:
+                ir.turns.append(
+                    Turn(
+                        role=role_norm,
+                        text=txt,
+                        timestamp=ts,
+                        model=rec_model if role_norm == "assistant" else "",
+                    )
+                )
+        elif rtype:
+            ir.note_dropped(f"{agent}_record:{rtype}")
+    return ir
+
+
+def parse_qwen(path: str) -> SessionIR:
+    return parse_qwen_family(path, agent="qwen")
+
+
+def parse_gigacode(path: str) -> SessionIR:
+    return parse_qwen_family(path, agent="gigacode")
+
+
 def parse_session(agent: str, path: str) -> SessionIR:
     if agent == "antigravity":
         return parse_antigravity(path)
@@ -311,11 +506,19 @@ def parse_session(agent: str, path: str) -> SessionIR:
         return parse_codex(path)
     if agent == "claude":
         return parse_claude(path)
+    if agent == "qwen":
+        return parse_qwen(path)
+    if agent == "gigacode":
+        return parse_gigacode(path)
     raise ValueError(f"Unsupported agent: {agent!r}")
 
 
 def discover_session_files(agent: str, roots: SourceRoots) -> list[str]:
-    """Return matching session transcript files sorted newest-first."""
+    """Return matching session transcript files sorted newest-first.
+
+    For `qwen` and `gigacode`, discovers active `*/chats/*.jsonl` sessions and intentionally
+    excludes `chats/archive/*.jsonl` to prevent duplicate active+archived session collisions.
+    """
     if agent == "antigravity":
         pattern = os.path.join(
             roots.antigravity_dir, "*", ".system_generated", "logs", "transcript.jsonl"
@@ -324,6 +527,10 @@ def discover_session_files(agent: str, roots: SourceRoots) -> list[str]:
         pattern = os.path.join(roots.codex_dir, "**", "*.jsonl")
     elif agent == "claude":
         pattern = os.path.join(roots.claude_dir, "**", "*.jsonl")
+    elif agent == "qwen":
+        pattern = os.path.join(roots.qwen_dir, "*", "chats", "*.jsonl")
+    elif agent == "gigacode":
+        pattern = os.path.join(roots.gigacode_dir, "*", "chats", "*.jsonl")
     else:
         raise ValueError(f"Unsupported agent: {agent!r}")
 
@@ -332,7 +539,12 @@ def discover_session_files(agent: str, roots: SourceRoots) -> list[str]:
     return files
 
 
-def escape_claude_project_dir(cwd: str) -> str:
-    """Encode a workspace path the way Claude Code names directories under `~/.claude/projects/`."""
+def escape_project_dir(cwd: str) -> str:
+    """Encode a workspace path the way Claude Code, Qwen Code, and GigaCode name project dirs."""
     norm = os.path.normpath(cwd)
     return re.sub(r"[^A-Za-z0-9-]", "-", norm)
+
+
+def escape_claude_project_dir(cwd: str) -> str:
+    """Backward-compatible alias for `escape_project_dir`."""
+    return escape_project_dir(cwd)

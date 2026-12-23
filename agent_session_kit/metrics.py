@@ -38,7 +38,7 @@ def _count_transcript_turns(agent: str, path: str, cutoff: dt.datetime) -> tuple
                     continue
                 try:
                     rec = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 if not isinstance(rec, dict):
                     continue
@@ -59,6 +59,9 @@ def _count_transcript_turns(agent: str, path: str, cutoff: dt.datetime) -> tuple
                         is_user = True
                 elif agent == "claude":
                     if rec.get("type") == "user" and not rec.get("isMeta"):
+                        is_user = True
+                elif agent in ("qwen", "gigacode"):
+                    if rec.get("type") == "user" or (not rec.get("type") and rec.get("role") == "user"):
                         is_user = True
                 if is_user:
                     total_u += 1

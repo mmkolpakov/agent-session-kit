@@ -1,4 +1,4 @@
-"""Level 3 portability (EXPERIMENTAL): best-effort JSONL conversion to Codex or Claude Code."""
+"""Level 3 portability (EXPERIMENTAL): best-effort JSONL conversion across Codex, Claude Code, Qwen Code, and GigaCode."""
 
 from __future__ import annotations
 
@@ -8,11 +8,12 @@ import os
 import uuid
 from dataclasses import dataclass, field
 
-from .adapters import SessionIR, escape_claude_project_dir, parse_session
+from . import __version__
+from .adapters import QWEN_FAMILY_AGENTS, SessionIR, escape_project_dir, parse_session
 from .redact import redact_text
 
-CONVERTIBLE_SOURCES = ("antigravity", "codex", "claude")
-CONVERTIBLE_TARGETS = ("codex", "claude")
+CONVERTIBLE_SOURCES = ("antigravity", "codex", "claude", "qwen", "gigacode")
+CONVERTIBLE_TARGETS = ("codex", "claude", "qwen", "gigacode")
 CONVERTIBLE_AGENTS = CONVERTIBLE_TARGETS
 CODEX_TARGET_CLI_VERSION = "0.178.0"
 
@@ -120,6 +121,40 @@ def _emit_codex_records(
     return session_uuid, records
 
 
+def _emit_qwen_family_records(ir: SessionIR, redact: bool) -> tuple[str, list[dict]]:
+    """Emit linear ChatRecord JSONL matching QwenLM/qwen-code (and GigaCode fork) schema."""
+    session_uuid = str(uuid.uuid4())
+    parent_uuid: str | None = None
+    records: list[dict] = []
+    cwd = ir.cwd or os.getcwd()
+    for turn in ir.turns:
+        text = redact_text(turn.text) if redact else turn.text
+        if not text.strip():
+            continue
+        rec_uuid = str(uuid.uuid4())
+        ts = turn.timestamp or _iso_now()
+        msg_role = "user" if turn.role == "user" else "model"
+        rec: dict = {
+            "uuid": rec_uuid,
+            "parentUuid": parent_uuid,
+            "sessionId": session_uuid,
+            "timestamp": ts,
+            "type": turn.role,
+            "cwd": cwd,
+            "version": f"agent-session-kit-{__version__}",
+            "gitBranch": ir.git_branch or "",
+            "message": {
+                "role": msg_role,
+                "parts": [{"text": text}],
+            },
+        }
+        if turn.role == "assistant" and (turn.model or ir.model):
+            rec["model"] = turn.model or ir.model
+        records.append(rec)
+        parent_uuid = rec_uuid
+    return session_uuid, records
+
+
 def convert_session(
     source_agent: str,
     target_agent: str,
@@ -130,7 +165,7 @@ def convert_session(
     max_turns: int | None = None,
     model_provider: str = "bifrost",
 ) -> ConversionReport:
-    """Best-effort experimental conversion into Codex or Claude Code JSONL transcripts."""
+    """Best-effort experimental conversion into Codex, Claude Code, Qwen Code, or GigaCode JSONL transcripts."""
     if source_agent not in CONVERTIBLE_SOURCES:
         raise ValueError(
             f"Unsupported conversion source {source_agent!r}; expected one of {CONVERTIBLE_SOURCES}."
@@ -155,13 +190,28 @@ def convert_session(
         ir.note_dropped("earlier_turns_trimmed", trimmed)
 
     resume_hint = ""
+    extra_warnings: list[str] = []
     if target_agent == "claude":
         session_id, records = _emit_claude_records(ir, redact=redact)
         eff_cwd = ir.cwd or os.getcwd()
-        escaped_cwd = escape_claude_project_dir(eff_cwd)
+        escaped_cwd = escape_project_dir(eff_cwd)
         resume_hint = (
             f"Place under ~/.claude/projects/{escaped_cwd}/{session_id}.jsonl and run "
             f"(from {eff_cwd}): claude --resume {session_id}"
+        )
+    elif target_agent in QWEN_FAMILY_AGENTS:
+        session_id, records = _emit_qwen_family_records(ir, redact=redact)
+        eff_cwd = ir.cwd or os.getcwd()
+        escaped_cwd = escape_project_dir(eff_cwd)
+        dot_root = ".qwen" if target_agent == "qwen" else ".gigacode"
+        cli_bin = "qwen" if target_agent == "qwen" else "gigacode"
+        resume_hint = (
+            f"Place under ~/{dot_root}/projects/{escaped_cwd}/chats/{session_id}.jsonl and run "
+            f"(from {eff_cwd}): {cli_bin} --resume {session_id}"
+        )
+        extra_warnings.append(
+            f"Target `{target_agent}` ChatRecord JSONL is schema-verified against QwenLM/qwen-code "
+            "ChatRecordingService (no `.runtime.json` fabricated); verify `--resume` on your local CLI version."
         )
     else:
         session_id, records = _emit_codex_records(
@@ -176,15 +226,25 @@ def convert_session(
         )
 
     out_abs = os.path.abspath(os.path.expanduser(output_path))
+    serialized_lines: list[str] = []
+    for rec in records:
+        line = json.dumps(rec, ensure_ascii=False)
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:
+            line = line.encode("utf-8", errors="replace").decode("utf-8")
+            ir.note_dropped("lone_surrogate_sanitized")
+        serialized_lines.append(line)
+    payload_bytes = ("\n".join(serialized_lines) + ("\n" if serialized_lines else "")).encode("utf-8")
     os.makedirs(os.path.dirname(out_abs), exist_ok=True)
-    with open(out_abs, "w", encoding="utf-8") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with open(out_abs, "wb") as fh:
+        fh.write(payload_bytes)
     os.chmod(out_abs, 0o600)
 
     warnings = [
         "EXPERIMENTAL: text conversation turns are preserved, while agent-specific tool-call schemas, "
         "provider thinking signatures, and encrypted reasoning blocks are intentionally dropped.",
+        *extra_warnings,
     ]
     if not ir.turns:
         warnings.append("Input transcript contained zero extractable user/assistant text turns.")

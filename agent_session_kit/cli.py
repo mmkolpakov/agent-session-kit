@@ -375,6 +375,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         ("antigravity", roots.antigravity_dir),
         ("codex", roots.codex_dir),
         ("claude", roots.claude_dir),
+        ("qwen", roots.qwen_dir),
+        ("gigacode", roots.gigacode_dir),
     ):
         count = len(discover_session_files(agent, roots))
         status = f"OK ({count} transcripts)" if os.path.isdir(path) else "not found"
@@ -602,7 +604,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cv = sub.add_parser(
         "convert",
-        help="L3 (EXPERIMENTAL): best-effort JSONL conversion (antigravity/codex/claude -> codex/claude).",
+        help="L3 (EXPERIMENTAL): best-effort JSONL conversion (antigravity/codex/claude/qwen/gigacode -> codex/claude/qwen/gigacode).",
     )
     p_cv.add_argument("source_agent", choices=CONVERTIBLE_SOURCES)
     p_cv.add_argument("target_agent", choices=CONVERTIBLE_TARGETS)

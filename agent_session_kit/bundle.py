@@ -14,10 +14,11 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .adapters import (
+    QWEN_FAMILY_AGENTS,
     SUPPORTED_AGENTS,
     SourceRoots,
     discover_session_files,
-    escape_claude_project_dir,
+    escape_project_dir,
     parse_session,
 )
 from .redact import redact_text
@@ -28,6 +29,8 @@ PARSER_FORMAT_VERSIONS: dict[str, int] = {
     "antigravity": 1,
     "codex": 1,
     "claude": 1,
+    "qwen": 1,
+    "gigacode": 1,
 }
 TEXT_EXTENSIONS = {".jsonl", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}
 
@@ -129,6 +132,26 @@ def _collect_files(
         project_dir_name = os.path.basename(os.path.dirname(transcript_path))
         default_subdir = posixpath.join(".claude", "projects", project_dir_name)
         return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))]
+
+    if agent in QWEN_FAMILY_AGENTS:
+        session_id = os.path.splitext(os.path.basename(transcript_path))[0]
+        parent = os.path.dirname(transcript_path)
+        if os.path.basename(parent) == "archive" and os.path.basename(os.path.dirname(parent)) == "chats":
+            project_dir_name = os.path.basename(os.path.dirname(os.path.dirname(parent)))
+            chat_tail = posixpath.join("chats", "archive")
+        elif os.path.basename(parent) == "chats":
+            project_dir_name = os.path.basename(os.path.dirname(parent))
+            chat_tail = "chats"
+        else:
+            project_dir_name = os.path.basename(parent)
+            chat_tail = "chats"
+        dot_root = ".qwen" if agent == "qwen" else ".gigacode"
+        default_subdir = posixpath.join(dot_root, "projects", project_dir_name, chat_tail)
+        files_out = [(transcript_path, os.path.basename(transcript_path))]
+        sidecar = os.path.join(parent, f"{session_id}.runtime.json")
+        if os.path.isfile(sidecar):
+            files_out.append((sidecar, os.path.basename(sidecar)))
+        return session_id, default_subdir, files_out
 
     raise BundleError(f"Unsupported agent: {agent!r}")
 
@@ -366,7 +389,17 @@ def restore_bundle(
         )
         if agent == "claude" and resolved_target_cwd:
             default_subdir = posixpath.join(
-                ".claude", "projects", escape_claude_project_dir(resolved_target_cwd)
+                ".claude", "projects", escape_project_dir(resolved_target_cwd)
+            )
+        elif agent in QWEN_FAMILY_AGENTS and resolved_target_cwd:
+            dot_root = ".qwen" if agent == "qwen" else ".gigacode"
+            chat_tail = (
+                posixpath.join("chats", "archive")
+                if default_subdir.endswith("/archive")
+                else "chats"
+            )
+            default_subdir = posixpath.join(
+                dot_root, "projects", escape_project_dir(resolved_target_cwd), chat_tail
             )
         dest_root = os.path.abspath(os.path.join(resolved_target_home, *default_subdir.split("/")))
 

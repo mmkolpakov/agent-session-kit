@@ -217,7 +217,7 @@ def run_backup(
                 out_path = os.path.join(repo_dir, rel)
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
                 md = render_digest(ir)
-                with open(out_path, "w", encoding="utf-8") as fh:
+                with open(out_path, "w", encoding="utf-8", errors="replace") as fh:
                     fh.write(md)
                 try:
                     os.utime(out_path, (st.st_atime, st.st_mtime))
@@ -250,7 +250,7 @@ def run_backup(
         idx_lines = [
             "# AI Sessions Archive Index",
             "",
-            f"Total indexed sessions: **{len(index_rows)}** (Antigravity + Codex + Claude Code)",
+            f"Total indexed sessions: **{len(index_rows)}** (Antigravity + Codex + Claude Code + Qwen Code + GigaCode)",
             "",
             "| Updated (UTC) | Agent | Session | Summary |",
             "|---|---|---|---|",
@@ -474,7 +474,7 @@ def build_handoff_markdown(
         return ", ".join(source_refs) or "blind-pack", "\n".join(brief).strip() + "\n"
 
     if not agent:
-        raise ValueError("Author handoff requires an agent name (antigravity|codex|claude).")
+        raise ValueError(f"Author handoff requires an agent name ({'|'.join(SUPPORTED_AGENTS)}).")
 
     repo_abs = os.path.abspath(os.path.expanduser(repo_dir))
     if refresh:

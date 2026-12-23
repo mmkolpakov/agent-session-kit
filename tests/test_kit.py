@@ -36,9 +36,13 @@ class SyntheticFixturesMixin:
         agy_dir = os.path.join(base, "agy_brain")
         codex_dir = os.path.join(base, "codex_sessions")
         claude_dir = os.path.join(base, "claude_projects")
+        qwen_dir = os.path.join(base, "qwen_projects")
+        gigacode_dir = os.path.join(base, "gigacode_projects")
         os.makedirs(agy_dir, exist_ok=True)
         os.makedirs(codex_dir, exist_ok=True)
         os.makedirs(claude_dir, exist_ok=True)
+        os.makedirs(qwen_dir, exist_ok=True)
+        os.makedirs(gigacode_dir, exist_ok=True)
 
         # Synthetic Antigravity session + artifact
         agy_conv = os.path.join(agy_dir, "conv-synth-001")
@@ -147,6 +151,8 @@ class SyntheticFixturesMixin:
             antigravity_dir=agy_dir,
             codex_dir=codex_dir,
             claude_dir=claude_dir,
+            qwen_dir=qwen_dir,
+            gigacode_dir=gigacode_dir,
         )
 
 
@@ -1175,8 +1181,14 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
 
             # Nightly audit regression guards:
             # 1) Valid JSON non-object lines (`null`, `[]`, `123`) in JSONL must not crash parsers
-            from agent_session_kit.adapters import parse_antigravity, parse_claude, parse_codex
-            for parser_fn in (parse_antigravity, parse_codex, parse_claude):
+            from agent_session_kit.adapters import (
+                parse_antigravity,
+                parse_claude,
+                parse_codex,
+                parse_gigacode,
+                parse_qwen,
+            )
+            for parser_fn in (parse_antigravity, parse_codex, parse_claude, parse_qwen, parse_gigacode):
                 bad_jl = os.path.join(tmp, f"nonobj_{parser_fn.__name__}.jsonl")
                 with open(bad_jl, "w", encoding="utf-8") as fh:
                     fh.write('null\n[1, 2]\n"bare string"\n123\n')
@@ -1199,6 +1211,451 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             self.assertTrue(os.path.isfile(hp))
             with open(hp, encoding="utf-8") as fh:
                 self.assertIn("env_secret_assignment", fh.read())
+
+
+class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
+    def _write_qwen_family_fixtures(
+        self,
+        qwen_dir: str,
+        gigacode_dir: str,
+    ) -> tuple[str, str, str]:
+        """Create synthetic Qwen Code and GigaCode JSONL + sidecar + archive fixtures."""
+        proj_slug = "-home-alice-work-demo"
+        qwen_chat = os.path.join(qwen_dir, proj_slug, "chats", "qwen-synth-001.jsonl")
+        qwen_runtime = os.path.join(qwen_dir, proj_slug, "chats", "qwen-synth-001.runtime.json")
+        qwen_archived = os.path.join(qwen_dir, proj_slug, "chats", "archive", "qwen-old-000.jsonl")
+        giga_chat = os.path.join(gigacode_dir, proj_slug, "chats", "giga-synth-001.jsonl")
+
+        # Qwen active session with /rewind branch, tool_result, system bridge, thought, functionCall
+        _write_jsonl(
+            qwen_chat,
+            [
+                {
+                    "uuid": "q-u1",
+                    "parentUuid": None,
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:00Z",
+                    "type": "user",
+                    "cwd": "/home/alice/work/demo",
+                    "version": "0.6.0",
+                    "gitBranch": "main",
+                    "message": {
+                        "role": "user",
+                        "parts": [{"text": "Inspect /home/alice/work/demo with key sk-qwenSecret1234567890abcd"}],
+                    },
+                },
+                # Abandoned branch before /rewind
+                {
+                    "uuid": "q-a-dead",
+                    "parentUuid": "q-u1",
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:02Z",
+                    "type": "assistant",
+                    "cwd": "/home/alice/work/demo",
+                    "model": "qwen3-coder-plus",
+                    "message": {
+                        "role": "model",
+                        "parts": [{"text": "Abandoned rewind branch answer"}],
+                    },
+                },
+                # Active branch after /rewind, crossing system + tool_result nodes
+                {
+                    "uuid": "q-sys1",
+                    "parentUuid": "q-u1",
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:03Z",
+                    "type": "system",
+                    "subtype": "rewind",
+                    "cwd": "/home/alice/work/demo",
+                },
+                {
+                    "uuid": "q-a1",
+                    "parentUuid": "q-sys1",
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:04Z",
+                    "type": "assistant",
+                    "cwd": "/home/alice/work/demo",
+                    "model": "qwen3-coder-plus",
+                    "message": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "hidden chain of thought", "thought": True},
+                            {"functionCall": {"name": "read_file", "args": {"path": "app.py"}}},
+                            {"text": "Checking app.py in /home/alice/work/demo."},
+                        ],
+                    },
+                },
+                {
+                    "uuid": "q-tr1",
+                    "parentUuid": "q-a1",
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:05Z",
+                    "type": "tool_result",
+                    "cwd": "/home/alice/work/demo",
+                    "message": {
+                        "role": "user",
+                        "parts": [{"functionResponse": {"name": "read_file", "response": {"ok": True}}}],
+                    },
+                },
+                {
+                    "uuid": "q-u2",
+                    "parentUuid": "q-tr1",
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:06Z",
+                    "type": "user",
+                    "cwd": "/home/alice/work/demo",
+                    "message": {"role": "user", "parts": [{"text": "Summarize findings."}]},
+                },
+                {
+                    "uuid": "q-a2",
+                    "parentUuid": "q-u2",
+                    "sessionId": "qwen-synth-001",
+                    "timestamp": "2026-01-15T13:00:07Z",
+                    "type": "assistant",
+                    "cwd": "/home/alice/work/demo",
+                    "model": "qwen3-coder-plus",
+                    "message": {"role": "model", "parts": [{"text": "Active branch summary ready."}]},
+                },
+            ],
+        )
+        with open(qwen_runtime, "w", encoding="utf-8") as fh:
+            json.dump({"sessionId": "qwen-synth-001", "cwd": "/home/alice/work/demo"}, fh)
+
+        # Archived Qwen chat (must be excluded from default discovery)
+        _write_jsonl(
+            qwen_archived,
+            [
+                {
+                    "uuid": "old-1",
+                    "parentUuid": None,
+                    "sessionId": "qwen-old-000",
+                    "timestamp": "2026-01-10T09:00:00Z",
+                    "type": "user",
+                    "cwd": "/home/alice/work/demo",
+                    "message": {"role": "user", "parts": [{"text": "Archived old prompt"}]},
+                }
+            ],
+        )
+
+        # GigaCode active session
+        _write_jsonl(
+            giga_chat,
+            [
+                {
+                    "uuid": "g-u1",
+                    "parentUuid": None,
+                    "sessionId": "giga-synth-001",
+                    "timestamp": "2026-01-15T14:00:00Z",
+                    "type": "user",
+                    "cwd": "/home/alice/work/demo",
+                    "gitBranch": "feat/giga",
+                    "message": {"role": "user", "parts": [{"text": "Verify GigaCode adapter."}]},
+                },
+                {
+                    "uuid": "g-a1",
+                    "parentUuid": "g-u1",
+                    "sessionId": "giga-synth-001",
+                    "timestamp": "2026-01-15T14:00:05Z",
+                    "type": "assistant",
+                    "cwd": "/home/alice/work/demo",
+                    "model": "gigachat-code-pro",
+                    "message": {"role": "model", "parts": [{"text": "GigaCode adapter verified."}]},
+                },
+            ],
+        )
+        return qwen_chat, qwen_archived, giga_chat
+
+    def test_discovery_tree_resolution_and_fallbacks(self) -> None:
+        from agent_session_kit.adapters import (
+            discover_session_files,
+            parse_gigacode,
+            parse_qwen,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            qwen_chat, _qwen_archived, giga_chat = self._write_qwen_family_fixtures(
+                roots.qwen_dir, roots.gigacode_dir
+            )
+
+            # Default discovery finds active chats and skips chats/archive/
+            self.assertEqual(discover_session_files("qwen", roots), [qwen_chat])
+            self.assertEqual(discover_session_files("gigacode", roots), [giga_chat])
+
+            # Parse Qwen: /rewind active branch preserved across system & tool_result, dead branch dropped
+            q_ir = parse_qwen(qwen_chat)
+            self.assertEqual(q_ir.agent, "qwen")
+            self.assertEqual(q_ir.session_id, "qwen-synth-001")
+            self.assertEqual(q_ir.cwd, "/home/alice/work/demo")
+            self.assertEqual(q_ir.git_branch, "main")
+            self.assertEqual(q_ir.model, "qwen3-coder-plus")
+            self.assertEqual(len(q_ir.turns), 4)
+            texts = [t.text for t in q_ir.turns]
+            self.assertNotIn("Abandoned rewind branch answer", texts)
+            self.assertIn("Active branch summary ready.", texts)
+            self.assertEqual(q_ir.dropped_items.get("branched_record"), 1)
+            self.assertEqual(q_ir.dropped_items.get("thought_block"), 1)
+            self.assertEqual(q_ir.dropped_items.get("tool_call"), 1)
+            self.assertEqual(q_ir.dropped_items.get("tool_result"), 1)
+            self.assertEqual(q_ir.dropped_items.get("qwen_system:rewind"), 1)
+
+            # Parse GigaCode
+            g_ir = parse_gigacode(giga_chat)
+            self.assertEqual(g_ir.agent, "gigacode")
+            self.assertEqual(g_ir.session_id, "giga-synth-001")
+            self.assertEqual(g_ir.git_branch, "feat/giga")
+            self.assertEqual(g_ir.model, "gigachat-code-pro")
+            self.assertEqual(len(g_ir.turns), 2)
+
+            # Tree fallback guards: cycle, duplicate UUID, dangling parent, and flat record format
+            cycle_f = os.path.join(tmp, "cycle.jsonl")
+            _write_jsonl(
+                cycle_f,
+                [
+                    {"uuid": "a", "parentUuid": "b", "type": "user", "message": {"role": "user", "parts": [{"text": "A"}]}},
+                    {"uuid": "b", "parentUuid": "a", "type": "assistant", "message": {"role": "model", "parts": [{"text": "B"}]}},
+                ],
+            )
+            cyc_ir = parse_qwen(cycle_f)
+            self.assertEqual(cyc_ir.dropped_items.get("tree_fallback_cycle"), 1)
+            self.assertEqual(len(cyc_ir.turns), 2)
+
+            dup_f = os.path.join(tmp, "dup.jsonl")
+            _write_jsonl(
+                dup_f,
+                [
+                    {"uuid": "x", "parentUuid": None, "type": "user", "message": {"role": "user", "parts": [{"text": "One"}]}},
+                    {"uuid": "x", "parentUuid": None, "type": "assistant", "message": {"role": "model", "parts": [{"text": "Two"}]}},
+                ],
+            )
+            dup_ir = parse_qwen(dup_f)
+            self.assertEqual(dup_ir.dropped_items.get("tree_fallback_duplicate_uuid"), 1)
+            self.assertEqual(len(dup_ir.turns), 2)
+
+            dang_f = os.path.join(tmp, "dangling.jsonl")
+            _write_jsonl(
+                dang_f,
+                [
+                    {"uuid": "u1", "parentUuid": None, "type": "user", "message": {"role": "user", "parts": [{"text": "First"}]}},
+                    {"uuid": "a1", "parentUuid": "missing-id", "type": "assistant", "message": {"role": "model", "parts": [{"text": "Second"}]}},
+                ],
+            )
+            dang_ir = parse_qwen(dang_f)
+            self.assertEqual(dang_ir.dropped_items.get("tree_fallback_dangling_parent"), 1)
+            self.assertEqual(len(dang_ir.turns), 2)
+
+            flat_f = os.path.join(tmp, "flat.jsonl")
+            _write_jsonl(
+                flat_f,
+                [
+                    {"role": "user", "content": "Flat user turn"},
+                    {"role": "model", "content": [{"text": "Flat model reply"}]},
+                ],
+            )
+            flat_ir = parse_gigacode(flat_f)
+            self.assertEqual([(t.role, t.text) for t in flat_ir.turns], [("user", "Flat user turn"), ("assistant", "Flat model reply")])
+
+    def test_l1_pack_restore_with_sidecar_cwd_remap_and_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            qwen_chat, qwen_archived, giga_chat = self._write_qwen_family_fixtures(
+                roots.qwen_dir, roots.gigacode_dir
+            )
+
+            # Pack active Qwen chat (must capture both .jsonl and .runtime.json sidecar)
+            bundle_q = os.path.join(tmp, "qwen.askit.tar.gz")
+            res_pack_q = pack_session("qwen", qwen_chat, bundle_q, roots=roots)
+            self.assertEqual(res_pack_q.files_packed, 2)
+            with tarfile.open(bundle_q, "r:gz") as tf:
+                mf = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+            self.assertEqual(mf["default_target_subdir"], ".qwen/projects/-home-alice-work-demo/chats")
+            self.assertEqual(
+                sorted(f["relpath"] for f in mf["files"]),
+                ["qwen-synth-001.jsonl", "qwen-synth-001.runtime.json"],
+            )
+
+            # Restore with --target-home + --target-cwd remaps escaped project slug AND embedded paths in both files
+            restored_home = os.path.join(tmp, "restored_home")
+            res_q = restore_bundle(
+                bundle_q,
+                target_home=restored_home,
+                target_cwd="/srv/bob/demo",
+            )
+            self.assertEqual(len(res_q.files_restored), 2)
+            remapped_jsonl = os.path.join(
+                restored_home, ".qwen", "projects", "-srv-bob-demo", "chats", "qwen-synth-001.jsonl"
+            )
+            remapped_rt = os.path.join(
+                restored_home, ".qwen", "projects", "-srv-bob-demo", "chats", "qwen-synth-001.runtime.json"
+            )
+            self.assertTrue(os.path.isfile(remapped_jsonl))
+            self.assertTrue(os.path.isfile(remapped_rt))
+            with open(remapped_jsonl, encoding="utf-8") as fh:
+                self.assertIn("/srv/bob/demo", fh.read())
+            with open(remapped_rt, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["cwd"], "/srv/bob/demo")
+
+            # Explicitly packing an archived file preserves chats/archive/ on restore with --target-cwd
+            bundle_arch = os.path.join(tmp, "qwen_arch.askit.tar.gz")
+            pack_session("qwen", qwen_archived, bundle_arch, roots=roots)
+            with tarfile.open(bundle_arch, "r:gz") as tf:
+                mf_arch = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+            self.assertEqual(
+                mf_arch["default_target_subdir"],
+                ".qwen/projects/-home-alice-work-demo/chats/archive",
+            )
+            restore_bundle(bundle_arch, target_home=restored_home, target_cwd="/srv/bob/demo")
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(
+                        restored_home,
+                        ".qwen",
+                        "projects",
+                        "-srv-bob-demo",
+                        "chats",
+                        "archive",
+                        "qwen-old-000.jsonl",
+                    )
+                )
+            )
+
+            # GigaCode pack & restore smoke
+            bundle_g = os.path.join(tmp, "giga.askit.tar.gz")
+            pack_session("gigacode", giga_chat, bundle_g, roots=roots)
+            restore_bundle(bundle_g, target_home=restored_home, target_cwd="/srv/bob/demo")
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(
+                        restored_home, ".gigacode", "projects", "-srv-bob-demo", "chats", "giga-synth-001.jsonl"
+                    )
+                )
+            )
+
+    def test_l2_backup_handoff_metrics_and_doctor(self) -> None:
+        from agent_session_kit.metrics import collect_session_metrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            self._write_qwen_family_fixtures(roots.qwen_dir, roots.gigacode_dir)
+
+            archive_dir = os.path.join(tmp, "archive")
+            summary = run_backup(archive_dir, roots=roots, push=False)
+            self.assertEqual(summary.total_indexed, 5)
+
+            # Redaction applied to Qwen digest, and GigaCode indexed too
+            q_sessions = list_archived_sessions(archive_dir, agent="qwen")
+            g_sessions = list_archived_sessions(archive_dir, agent="gigacode")
+            self.assertEqual(len(q_sessions), 1)
+            self.assertEqual(len(g_sessions), 1)
+            with open(q_sessions[0]["path"], encoding="utf-8") as fh:
+                q_md = fh.read()
+            self.assertIn("[REDACTED_SK]", q_md)
+            self.assertNotIn("sk-qwenSecret1234567890abcd", q_md)
+
+            # Handoff works for both qwen and gigacode
+            _ref_q, md_q = build_handoff_markdown("qwen", "latest", repo_dir=archive_dir, refresh=False)
+            self.assertIn("qwen-synth-001", md_q)
+            _ref_g, md_g = build_handoff_markdown("gigacode", "latest", repo_dir=archive_dir, refresh=False)
+            self.assertIn("giga-synth-001", md_g)
+
+            # Metrics counts qwen & gigacode user turns
+            rep = collect_session_metrics(roots, hours=48.0)
+            self.assertEqual(rep["active_parent_sessions"], 5)
+            by_agent = {s["agent"]: s for s in rep["sessions"]}
+            self.assertEqual(by_agent["qwen"]["total_user_turns"], 2)
+            self.assertEqual(by_agent["gigacode"]["total_user_turns"], 1)
+
+            # CLI doctor prints all 5 roots cleanly
+            self.assertEqual(cli_main(["doctor"]), 0)
+
+    def test_l3_convert_matrix_qwen_and_gigacode(self) -> None:
+        from agent_session_kit.adapters import parse_gigacode, parse_qwen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = self._create_roots(tmp)
+            qwen_chat, _qwen_archived, _giga_chat = self._write_qwen_family_fixtures(
+                roots.qwen_dir, roots.gigacode_dir
+            )
+            agy_transcript = os.path.join(
+                roots.antigravity_dir, "conv-synth-001", ".system_generated", "logs", "transcript.jsonl"
+            )
+            claude_transcript = os.path.join(
+                roots.claude_dir, "-home-alice-work-demo", "claude-synth-001.jsonl"
+            )
+
+            # 1) qwen -> codex (with redact=True)
+            out_codex = os.path.join(tmp, "qwen_to_codex.jsonl")
+            r1 = convert_session("qwen", "codex", qwen_chat, out_codex, redact=True)
+            self.assertEqual(r1.turns_converted, 4)
+            c_ir = parse_codex(out_codex)
+            self.assertEqual(len(c_ir.turns), 4)
+            self.assertNotIn("sk-qwenSecret1234567890abcd", c_ir.turns[0].text)
+            self.assertIn("[REDACTED_SK]", c_ir.turns[0].text)
+
+            # 2) qwen -> claude
+            out_claude = os.path.join(tmp, "qwen_to_claude.jsonl")
+            r2 = convert_session("qwen", "claude", qwen_chat, out_claude)
+            self.assertEqual(r2.turns_converted, 4)
+            cl_ir = parse_claude(out_claude)
+            self.assertEqual(len(cl_ir.turns), 4)
+
+            # 3) qwen -> gigacode (verifies schema, uuid/parentUuid chain, no fabricated .runtime.json)
+            out_giga = os.path.join(tmp, "qwen_to_giga.jsonl")
+            r3 = convert_session("qwen", "gigacode", qwen_chat, out_giga)
+            self.assertEqual(r3.turns_converted, 4)
+            self.assertIn("gigacode --resume", r3.resume_hint)
+            self.assertIn(".gigacode/projects/-home-alice-work-demo/chats/", r3.resume_hint)
+            self.assertTrue(any("schema-verified" in w for w in r3.warnings))
+            self.assertFalse(os.path.exists(out_giga[:-6] + ".runtime.json"))
+            with open(out_giga, encoding="utf-8") as fh:
+                emitted = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(emitted), 4)
+            self.assertIsNone(emitted[0]["parentUuid"])
+            self.assertEqual(emitted[1]["parentUuid"], emitted[0]["uuid"])
+            self.assertEqual([e["type"] for e in emitted], ["user", "assistant", "user", "assistant"])
+            self.assertEqual([e["message"]["role"] for e in emitted], ["user", "model", "user", "model"])
+            g_rt = parse_gigacode(out_giga)
+            self.assertEqual(len(g_rt.turns), 4)
+            self.assertEqual(g_rt.cwd, "/home/alice/work/demo")
+
+            # 4) antigravity -> qwen (with redact=True)
+            out_qwen = os.path.join(tmp, "agy_to_qwen.jsonl")
+            r4 = convert_session("antigravity", "qwen", agy_transcript, out_qwen, redact=True)
+            self.assertEqual(r4.turns_converted, 2)
+            self.assertIn("qwen --resume", r4.resume_hint)
+            q_rt = parse_qwen(out_qwen)
+            self.assertEqual(len(q_rt.turns), 2)
+            self.assertNotIn("sk-synth1234567890abcdef", q_rt.turns[0].text)
+            self.assertIn("[REDACTED_SK]", q_rt.turns[0].text)
+
+            # 5) claude -> gigacode
+            out_cl_giga = os.path.join(tmp, "claude_to_giga.jsonl")
+            r5 = convert_session("claude", "gigacode", claude_transcript, out_cl_giga)
+            self.assertEqual(r5.turns_converted, 2)
+            self.assertEqual(len(parse_gigacode(out_cl_giga).turns), 2)
+
+            # 6) Disprover regression guards:
+            #    (a) deeply nested JSONL line must not crash with RecursionError
+            import sys
+
+            deep_f = os.path.join(tmp, "deep_nest.jsonl")
+            depth = max(sys.getrecursionlimit() + 100, 10000)
+            with open(deep_f, "w", encoding="utf-8") as fh:
+                fh.write("[" * depth + "0" + "]" * depth + "\n")
+            deep_ir = parse_qwen(deep_f)
+            self.assertEqual(deep_ir.dropped_items.get("malformed_jsonl_line"), 1)
+
+            #    (b) escaped lone surrogate (\ud800) must not crash convert_session with UnicodeEncodeError
+            sur_in = os.path.join(tmp, "lone_surrogate.jsonl")
+            sur_out = os.path.join(tmp, "lone_surrogate_out.jsonl")
+            with open(sur_in, "w", encoding="utf-8") as fh:
+                fh.write(r'{"type":"user","message":{"role":"user","parts":[{"text":"bad \ud800 end"}]}}' + "\n")
+            r_sur = convert_session("qwen", "gigacode", sur_in, sur_out)
+            self.assertEqual(r_sur.turns_converted, 1)
+            self.assertEqual(r_sur.dropped_items.get("lone_surrogate_sanitized"), 1)
+            with open(sur_out, encoding="utf-8") as fh:
+                sur_rec = json.loads(fh.readline())
+            self.assertEqual(sur_rec["message"]["parts"][0]["text"], "bad ? end")
 
 
 if __name__ == "__main__":
