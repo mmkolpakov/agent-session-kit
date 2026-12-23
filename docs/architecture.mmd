@@ -1,0 +1,6 @@
+flowchart LR
+    Src["Local session files"] -->|pack| Tar[("Verified .tar.gz")]
+    Tar -->|restore| Same["Same agent, new machine"]
+    Src -->|backup| Git[("Private Git archive")]
+    Git -->|handoff| Any["Any other agent"]
+    Src -.->|"convert (lossy)"| Other["Target CLI format"]

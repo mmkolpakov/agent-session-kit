@@ -24,7 +24,8 @@ from .adapters import (
 from .redact import install_pre_commit_hook, redact_text
 
 DEFAULT_ARCHIVE_DIR = os.path.expanduser(
-    os.environ.get("AI_SESSIONS_BACKUP_DIR", "~/.local/share/ai-sessions-backup")
+    os.environ.get("ASKIT_ARCHIVE_DIR")
+    or os.environ.get("AI_SESSIONS_BACKUP_DIR", "~/.local/share/ai-sessions-backup")
 )
 GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 

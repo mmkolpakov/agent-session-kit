@@ -916,7 +916,7 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             # Sticky EXCEPTION: cannot silently record next cycle until human acknowledges!
             with self.assertRaises(ValueError):
                 record_cycle(cp, artifact_path=art, contract_path=spec, defects=[], oracle_exit=0)
-            ack_cycle(cp, actor="maksim", reason="Confirmed manual intervention on d2")
+            ack_cycle(cp, actor="alice", reason="Confirmed manual intervention on d2")
 
             # Cycle 4: reverts to Cycle 1 state -> EXCEPTION (A->B->A oscillation)
             with open(art, "w", encoding="utf-8") as fh:
@@ -924,7 +924,7 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             c4 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=["d1", "d2"], oracle_exit=0)
             self.assertEqual(c4["decision"], "EXCEPTION")
             self.assertIn("oscillation", c4["reason"])
-            ack_cycle(cp, actor="maksim", reason="Try fresh approach C")
+            ack_cycle(cp, actor="alice", reason="Try fresh approach C")
 
             # Cycle 5: mutating contract file ALWAYS triggers EXCEPTION; approved strictly via ack_cycle (no self-bypass!)
             with open(art, "w", encoding="utf-8") as fh:
@@ -934,13 +934,13 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             c5 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=[], oracle_exit=0)
             self.assertEqual(c5["decision"], "EXCEPTION")
             self.assertEqual(c5["reason"], "contract_mutated_without_approval")
-            ack_cycle(cp, actor="maksim", reason="Approved contract update")
+            ack_cycle(cp, actor="alice", reason="Approved contract update")
 
             # Dropping --contract after pinning also triggers EXCEPTION (no silent unpinning!)
             c5b = record_cycle(cp, artifact_path=art, defects=[], oracle_exit=0)
             self.assertEqual(c5b["decision"], "EXCEPTION")
             self.assertEqual(c5b["reason"], "contract_omitted_after_pinning")
-            ack_cycle(cp, actor="maksim", reason="Keep contract pinned")
+            ack_cycle(cp, actor="alice", reason="Keep contract pinned")
 
             # Cycle 6: approved new contract hash is now baseline -> green->red oracle regression caught cleanly
             with open(art, "w", encoding="utf-8") as fh:
@@ -956,7 +956,7 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             self.assertEqual(r1["decision"], "CONTINUE")
             self.assertEqual(r2["decision"], "EXCEPTION")
             self.assertEqual(r2["reason"], "stuck_no_progress_red_oracle")
-            ack_cycle(cp_red, actor="maksim", reason="Retry once more")
+            ack_cycle(cp_red, actor="alice", reason="Retry once more")
             r3 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
             self.assertEqual(r3["decision"], "EXCEPTION")
             self.assertNotIn("oscillation", r3["reason"])
@@ -968,7 +968,7 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             s3 = record_cycle(cp2, artifact_hash="h3", defects=["e1"], oracle_exit=1, oracle_stderr="boom line 7")
             self.assertEqual((s1["decision"], s2["decision"], s3["decision"]), ("CONTINUE", "CONTINUE", "EXCEPTION"))
             self.assertIn("stuck_oracle", s3["reason"])
-            ack_cycle(cp2, actor="maksim", reason="Fixed root cause")
+            ack_cycle(cp2, actor="alice", reason="Fixed root cause")
 
             # Clean green zero defects -> CONVERGED; irreversible -> EXCEPTION
             s4 = record_cycle(cp2, artifact_hash="h4", defects=[], oracle_exit=0)
@@ -1044,17 +1044,17 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             self.assertEqual(n1["id"], n2["id"])
             self.assertEqual(len(list_notices(np, namespace="local/ai-kits")), 1)
 
-            # Human policy in local/home-infra must NOT leak into local/ai-kits even with include_external=True!
+            # Human policy in local/ops-team must NOT leak into local/ai-kits even with include_external=True!
             post_notice(
-                "Freeze VM migration until dedicated mini-PC",
+                "Freeze schema migration until backups pass",
                 path=np,
                 tag="policy",
                 authority="human",
-                namespace="local/home-infra",
+                namespace="local/ops-team",
             )
             ai_with_ext = list_notices(np, namespace="local/ai-kits", include_external=True)
             self.assertEqual([x["tag"] for x in ai_with_ext], ["release"])  # policy NOT leaked across namespaces!
-            home_with_ext = list_notices(np, namespace="local/home-infra", include_external=True)
+            home_with_ext = list_notices(np, namespace="local/ops-team", include_external=True)
             self.assertEqual(sorted(x["tag"] for x in home_with_ext), ["policy", "release"])  # external release IS visible!
 
             # End-to-end REAL ssh-keygen -Y sign + verify team-mode test!

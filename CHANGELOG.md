@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to `agent-session-kit` are documented in this file.
+
+## [1.7.1] - 2026-12-23
+
+- Added GitHub Actions CI matrix across Python 3.10–3.13 (`python3 -W error -m unittest`).
+- Added `ASKIT_ARCHIVE_DIR` environment variable with backward-compatible fallback to `AI_SESSIONS_BACKUP_DIR`.
+- Rewrote `README.md` for clarity, moved detailed compatibility tables and optional workflow docs into `docs/`, added `CHANGELOG.md` and `CONTRIBUTING.md`.
+- Updated authorship metadata in `NOTICE` and `pyproject.toml` (Maxim Kolpakov and Fedor Kolpakov) and replaced personal placeholders in examples/tests.
+
+## [1.7.0] - 2026-12-23
+
+- Audited against unpacked `@qwen-code/qwen-code@0.31.0` and `gigacode-cli@26.11.141` and verified end-to-end (`qwen --resume`, `gigacode sessions list`, native `SessionService.loadSession()`).
+- Added position-stable multi-line UUID fragment aggregation with `parts_truncated` tracking and upstream-matching `selectTranscriptLeaf` / `/rewind` handling.
+- Expanded L1 packing to all 13 official Qwen/GigaCode sidecars with `O_NOFOLLOW`, single-link, and 16 MiB guards plus `skipped_sidecars` manifest reporting and boundary-aware path remapping.
+- Added `--target-cwd`, `--install`, `--target-home`, and `--force` to `convert` with atomic `0600` writes.
+
+## [1.6.0] - 2026-12-23
+
+- Added Qwen Code CLI (`qwen`) and GigaCode CLI (`gigacode`) support across L1, L2, and L3.
+- Hardened all JSONL parsers against `RecursionError` on deeply nested lines and sanitized escaped lone surrogates before writing output files.
+
+## [1.5.2] - 2026-12-23
+
+- Guarded all JSONL parsers against valid non-object JSON lines (`null`, arrays, primitives).
+- Fixed `install_pre_commit_hook` for git worktrees where `.git` is a file and added `env_secret_assignment` detection.
+- Bounded human notice TTLs against overflow and non-finite floats.
+
+## [1.5.0] - 2026-12-23
+
+- Added scoped anti-contagion rules and SSH signing seam (`ASKIT_ALLOWED_SIGNERS`) for `notice`, sticky `cycle ack`, contract hash pinning, and `metrics`.
+- `1.5.1` added safe legacy demotion for pre-1.5.0 notices without an `authority` field.
+
+## [1.4.0] - 2026-12-23
+
+- Added `cycle` loop convergence tracking and `notice` cross-session feed.
+
+## [1.3.0] - 2026-12-23
+
+- Added scoped fact ledger (`author_internal` / `world_grounding`) and `handoff --view blind`.
+
+## [1.2.0] - 2026-12-23
+
+- Added fact `ledger` with tiered verification, `REFUTED` negative memory, and transitive `depends_on` invalidation (`1.2.1` added `synthetic_audience` provenance cap).
+
+## [1.1.0] - 2026-12-22
+
+- Added live-verified `convert` targets for Codex `0.178+` (`1.1.0`/`1.1.1`) and Claude Code `2.1+` (`1.1.2`), plus stdin handoff piping to DeepSeek Harness (`dsh`).
+
+## [1.0.0] - 2026-12-22
+
+- Initial stable release: L1 verified `.tar.gz` bundles with `manifest.json` and `format_version` guard, L2 private redacted Git archive and Markdown handoff, and L3 experimental convert.
