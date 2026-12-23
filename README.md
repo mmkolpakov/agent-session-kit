@@ -97,14 +97,19 @@ agent-session-kit search "migration"
 agent-session-kit handoff antigravity latest --turns 12 --out .ai/handoff/current.md
 agent-session-kit handoff antigravity latest --turns 12 --ledger .ai/ledger.json --out - | dsh headless -
 
-# Record grounded facts and negative memory (REFUTED) across context resets
+# Export a Blind Review Pack (strips author transcript; requires World Grounding Pack or world_grounding ledger facts)
+agent-session-kit handoff --view blind --grounding docs/world-pack.md --artifact docs/draft.md --ledger .ai/ledger.json --out -
+
+# Record grounded facts (author_internal or world_grounding) and negative memory (REFUTED) across context resets
 agent-session-kit ledger --file .ai/ledger.json add "Unit suite passes 21/21 under -W error" --tier TESTED --evidence "python3 -W error -m unittest (exit 0)"
+agent-session-kit ledger --file .ai/ledger.json add "RFC 9110 forbids request bodies on GET semantics" --tier VERIFIED --scope world_grounding --evidence "https://www.rfc-editor.org/rfc/rfc9110"
 agent-session-kit ledger --file .ai/ledger.json add "Slide 4 math mismatch spotted by blind persona" --tier OBSERVED --source synthetic_audience
 agent-session-kit ledger --file .ai/ledger.json add "Approach X broke ABI" --refuted --reason "Changed MetaSerializer.serialName" --oracle-hash "sha256:abc123"
 agent-session-kit ledger --file .ai/ledger.json index
+agent-session-kit ledger --file .ai/ledger.json index --scope world_grounding
 ```
 
-> Entries recorded with `--source synthetic_audience` are hard-capped at `OBSERVED` and tagged `[SYNTHETIC · NOT EVIDENCE]` in rollover views until verified and promoted by an `--source oracle` or `--source human` check.
+> **Blind to Author ≠ Blind to World:** `--view blind` strips author rationale and transcript turns while requiring external world grounding (`--grounding` or `ACTIVE` `--scope world_grounding` facts). Entries with `--source synthetic_audience` are hard-capped at `OBSERVED`, blocked from writing to `--scope world_grounding`, and tagged `[SYNTHETIC · NOT EVIDENCE]` until promoted with evidence by `--source oracle` or `--source human`.
 
 ### L3: Experimental JSONL conversion (`Antigravity / Codex / Claude -> Codex / Claude`)
 

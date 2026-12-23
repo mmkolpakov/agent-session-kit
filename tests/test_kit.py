@@ -748,6 +748,128 @@ class TestLedgerAndRollover(SyntheticFixturesMixin, unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"Should reject tamper case {bad_entry}"):
                     load_ledger(tampered_syn)
 
+    def test_ledger_scopes_and_blind_handoff_isolation(self) -> None:
+        from agent_session_kit.ledger import add_entry, format_rollover_index, load_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = os.path.join(tmp, "scoped_ledger.json")
+            # synthetic_audience cannot write directly into world_grounding
+            with self.assertRaises(ValueError):
+                add_entry(
+                    lp,
+                    claim="Synthetic persona guess about RFC timeout limit",
+                    tier="OBSERVED",
+                    source="synthetic_audience",
+                    scope="world_grounding",
+                )
+            # Record one author_internal fact and one world_grounding fact
+            add_entry(
+                lp,
+                claim="Author internal draft excuse should stay hidden in blind view",
+                tier="VERIFIED",
+                evidence="chat turn 4",
+                scope="author_internal",
+                entry_id="auth_1",
+            )
+            add_entry(
+                lp,
+                claim="Spec v4.2 mandates timeout_s >= 300 and Bearer auth",
+                tier="PROVEN",
+                evidence="docs/spec-v4.2.md:10",
+                scope="world_grounding",
+                entry_id="world_1",
+            )
+            idx_world = format_rollover_index(lp, scope="world_grounding")
+            self.assertIn("scope=world_grounding", idx_world)
+            self.assertIn("world_1", idx_world)
+            self.assertNotIn("auth_1", idx_world)
+
+            # Tampered JSON with synthetic_audience + world_grounding must fail load_ledger
+            bad_scope = os.path.join(tmp, "bad_scope.json")
+            with open(bad_scope, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "entries": [
+                            {
+                                "id": "sw1",
+                                "status": "ACTIVE",
+                                "tier": "OBSERVED",
+                                "source": "synthetic_audience",
+                                "scope": "world_grounding",
+                                "claim": "Circular self-grounding attempt",
+                                "depends_on": [],
+                            }
+                        ],
+                    },
+                    fh,
+                )
+            with self.assertRaises(ValueError):
+                load_ledger(bad_scope)
+
+            # Blind handoff without grounding AND without world_grounding ledger facts must fail
+            lp_author_only = os.path.join(tmp, "author_only.json")
+            add_entry(lp_author_only, claim="Internal note only without world grounding", tier="VERIFIED")
+            with self.assertRaises(ValueError):
+                build_handoff_markdown(view="blind", ledger_path=lp_author_only)
+
+            # Blind handoff with grounding + artifact + scoped ledger strips author turns & redacts secrets
+            roots = self._create_roots(tmp)
+            archive_dir = os.path.join(tmp, "archive")
+            run_backup(archive_dir, roots=roots, push=False)
+
+            grounding_f = os.path.join(tmp, "world-pack.md")
+            with open(grounding_f, "w", encoding="utf-8") as fh:
+                fh.write("# Domain Standard\nRequires timeout_s >= 300. Token sk-worldSecret1234567890abcd\n")
+            artifact_f = os.path.join(tmp, "draft.yaml")
+            with open(artifact_f, "w", encoding="utf-8") as fh:
+                fh.write("timeout_s: 120\nauth_header: X-Legacy-Key\n")
+
+            src_ref, blind_md = build_handoff_markdown(
+                "codex",
+                "latest",
+                repo_dir=archive_dir,
+                refresh=False,
+                ledger_path=lp,
+                view="blind",
+                grounding_path=grounding_f,
+                artifact_path=artifact_f,
+            )
+            self.assertIn("grounding:world-pack.md@", src_ref)
+            self.assertIn("Blind Review Pack (Author Plane Stripped)", blind_md)
+            self.assertIn("Requires timeout_s >= 300", blind_md)
+            self.assertIn("timeout_s: 120", blind_md)
+            self.assertIn("world_1", blind_md)
+            self.assertIn("[REDACTED_SK]", blind_md)
+            self.assertNotIn("sk-worldSecret1234567890abcd", blind_md)
+            # Author plane must NOT leak into blind pack
+            self.assertNotIn("auth_1", blind_md)
+            self.assertNotIn("Parser refactored", blind_md)
+            self.assertNotIn("Recent Context", blind_md)
+
+            # CLI smoke: blind handoff works without specifying agent positional arg
+            out_blind = os.path.join(tmp, "blind_out.md")
+            rc = cli_main(
+                [
+                    "handoff",
+                    "--view",
+                    "blind",
+                    "--grounding",
+                    grounding_f,
+                    "--artifact",
+                    artifact_f,
+                    "--ledger",
+                    lp,
+                    "--out",
+                    out_blind,
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(out_blind))
+            # Author view without agent must fail cleanly
+            rc_err = cli_main(["handoff", "--view", "author", "--out", out_blind])
+            self.assertEqual(rc_err, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

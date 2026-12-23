@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -375,8 +376,23 @@ def search_archived_sessions(
     return matches
 
 
+HANDOFF_VIEWS = ("author", "blind")
+
+
+def _read_redacted_doc(path: str) -> tuple[str, str, str]:
+    """Read a UTF-8 file, return `(basename, sha256_prefix, redacted_content)`."""
+    resolved = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(f"File not found: {resolved}")
+    with open(resolved, "rb") as fh:
+        raw = fh.read()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    text = redact_text(raw.decode("utf-8", errors="replace")).strip()
+    return os.path.basename(resolved), digest, text
+
+
 def build_handoff_markdown(
-    agent: str,
+    agent: str | None = None,
     session_query: str = "latest",
     *,
     repo_dir: str = DEFAULT_ARCHIVE_DIR,
@@ -384,8 +400,76 @@ def build_handoff_markdown(
     refresh: bool = True,
     roots: SourceRoots | None = None,
     ledger_path: str | None = None,
+    view: str = "author",
+    grounding_path: str | None = None,
+    artifact_path: str | None = None,
 ) -> tuple[str, str]:
-    """Return `(source_archive_path, handoff_markdown)` for a cross-agent handoff."""
+    """Return `(source_ref, handoff_markdown)` for author or blind-review handoff."""
+    view_l = view.strip().lower()
+    if view_l not in HANDOFF_VIEWS:
+        raise ValueError(f"Invalid handoff view {view!r}; expected one of {', '.join(HANDOFF_VIEWS)}")
+
+    if view_l == "blind":
+        from .ledger import WORLD_SCOPE, format_rollover_index, load_ledger
+
+        has_world_ledger = False
+        world_ledger_md = ""
+        if ledger_path:
+            ldata = load_ledger(ledger_path)
+            world_active = [
+                e for e in (ldata.get("entries") or [])
+                if e.get("scope") == WORLD_SCOPE and e.get("status") == "ACTIVE"
+            ]
+            if world_active:
+                has_world_ledger = True
+                world_ledger_md = format_rollover_index(ledger_path, scope=WORLD_SCOPE).rstrip()
+        if not grounding_path and not has_world_ledger:
+            raise ValueError(
+                "Blind handoff requires --grounding <file> or a --ledger containing at least one "
+                "ACTIVE world_grounding fact (Blind to Author != Blind to World)."
+            )
+
+        brief = [
+            "# Blind Review Pack (Author Plane Stripped)",
+            "",
+            "> Author rationale, session history, model metadata, and prior framing have been intentionally stripped. "
+            "Evaluate strictly against the World / Audience Grounding Pack and Target Artifact below.",
+            "",
+        ]
+        source_refs: list[str] = []
+        if grounding_path:
+            g_name, g_hash, g_text = _read_redacted_doc(grounding_path)
+            source_refs.append(f"grounding:{g_name}@{g_hash}")
+            brief.extend([
+                f"## World / Audience Grounding Pack (`{g_name}`, sha256:`{g_hash}`)",
+                "",
+                g_text,
+                "",
+            ])
+        if has_world_ledger:
+            source_refs.append(f"ledger:{os.path.basename(os.path.expanduser(ledger_path or ''))}")
+            brief.extend([
+                "## World Grounding Ledger (`scope=world_grounding`)",
+                "",
+                world_ledger_md,
+                "",
+            ])
+        if artifact_path:
+            a_name, a_hash, a_text = _read_redacted_doc(artifact_path)
+            source_refs.append(f"artifact:{a_name}@{a_hash}")
+            brief.extend([
+                "---",
+                "",
+                f"## Target Artifact Under Review (`{a_name}`, sha256:`{a_hash}`)",
+                "",
+                a_text,
+                "",
+            ])
+        return ", ".join(source_refs) or "blind-pack", "\n".join(brief).strip() + "\n"
+
+    if not agent:
+        raise ValueError("Author handoff requires an agent name (antigravity|codex|claude).")
+
     repo_abs = os.path.abspath(os.path.expanduser(repo_dir))
     if refresh:
         run_backup(repo_abs, roots=roots, push=False, force=False)
@@ -428,6 +512,16 @@ def build_handoff_markdown(
             "---",
             "",
         ])
+    if grounding_path:
+        g_name, g_hash, g_text = _read_redacted_doc(grounding_path)
+        brief.extend([
+            f"## World / Audience Grounding Pack (`{g_name}`, sha256:`{g_hash}`)",
+            "",
+            g_text,
+            "",
+            "---",
+            "",
+        ])
     brief.extend([
         header,
         "",
@@ -436,4 +530,13 @@ def build_handoff_markdown(
         "",
         "\n".join(selected),
     ])
+    if artifact_path:
+        a_name, a_hash, a_text = _read_redacted_doc(artifact_path)
+        brief.extend([
+            "",
+            "---",
+            f"## Target Artifact (`{a_name}`, sha256:`{a_hash}`)",
+            "",
+            a_text,
+        ])
     return target, "\n".join(brief).strip() + "\n"

@@ -33,6 +33,9 @@ PINNED_RANK = 2  # PROVEN and TESTED stay pinned across bounded rollover views
 VALID_STATUSES = ("ACTIVE", "REFUTED", "INVALIDATED")
 SOURCES = ("oracle", "human", "synthetic_audience")
 SYNTHETIC_SOURCE = "synthetic_audience"
+SCOPES = ("author_internal", "world_grounding")
+DEFAULT_SCOPE = "author_internal"
+WORLD_SCOPE = "world_grounding"
 
 _MIN_CLAIM_CHARS = 8
 _WS_RE = re.compile(r"\s+")
@@ -107,6 +110,7 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
         src = "oracle"
     if src not in SOURCES:
         raise ValueError(f"Corrupt ledger entry {eid!r} (invalid source {src_raw!r}) in {path}")
+    pf_norm: str | None = None
     pf_raw = raw.get("promoted_from")
     if pf_raw is not None:
         if not isinstance(pf_raw, str) or pf_raw.strip().lower() not in SOURCES:
@@ -116,6 +120,19 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
             raise ValueError(
                 f"Corrupt ledger entry {eid!r} (promoted_from={SYNTHETIC_SOURCE!r} with unpromoted source) in {path}"
             )
+    scope_raw = raw.get("scope")
+    if "scope" in raw:
+        if not isinstance(scope_raw, str) or not scope_raw.strip():
+            raise ValueError(f"Corrupt ledger entry {eid!r} (invalid scope {scope_raw!r}) in {path}")
+        scope = scope_raw.strip().lower()
+    else:
+        scope = DEFAULT_SCOPE
+    if scope not in SCOPES:
+        raise ValueError(f"Corrupt ledger entry {eid!r} (invalid scope {scope_raw!r}) in {path}")
+    if src == SYNTHETIC_SOURCE and scope == WORLD_SCOPE:
+        raise ValueError(
+            f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot populate scope={WORLD_SCOPE!r} in {path}"
+        )
     if src == SYNTHETIC_SOURCE and TIER_RANK[tier] > TIER_RANK["OBSERVED"]:
         raise ValueError(
             f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot exceed OBSERVED tier (got {tier!r}) in {path}"
@@ -129,6 +146,9 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
     norm["status"] = st
     norm["tier"] = tier
     norm["source"] = src
+    norm["scope"] = scope
+    if pf_norm is not None:
+        norm["promoted_from"] = pf_norm
     norm["depends_on"] = [d.strip() for d in deps if d.strip()]
     return norm
 
@@ -225,6 +245,7 @@ def add_entry(
     oracle_hash: str = "",
     entry_id: str | None = None,
     source: str = "oracle",
+    scope: str = DEFAULT_SCOPE,
 ) -> tuple[dict[str, Any], list[str]]:
     """Record a grounded fact or REFUTED negative-memory entry with lock, dedup, & cascade."""
     clean_claim = redact_text(_WS_RE.sub(" ", claim.strip()))
@@ -238,6 +259,14 @@ def add_entry(
     src_l = source.strip().lower()
     if src_l not in SOURCES:
         raise ValueError(f"Invalid source {source!r}; expected one of {', '.join(SOURCES)}")
+    scope_l = scope.strip().lower()
+    if scope_l not in SCOPES:
+        raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(SCOPES)}")
+    if src_l == SYNTHETIC_SOURCE and scope_l == WORLD_SCOPE:
+        raise ValueError(
+            f"source={SYNTHETIC_SOURCE!r} cannot write to scope={WORLD_SCOPE!r}; "
+            "world grounding must come from oracle or human evidence."
+        )
     if src_l == SYNTHETIC_SOURCE and refuted:
         raise ValueError(
             f"source={SYNTHETIC_SOURCE!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
@@ -312,6 +341,8 @@ def add_entry(
                     existing["tier"] = tier_u
             else:
                 existing["tier"] = tier_u
+            if scope_l == WORLD_SCOPE or existing.get("scope", DEFAULT_SCOPE) != WORLD_SCOPE:
+                existing["scope"] = scope_l
             existing["status"] = status
             if clean_ev:
                 existing["evidence"] = clean_ev
@@ -337,6 +368,7 @@ def add_entry(
                 "status": status,
                 "tier": tier_u,
                 "source": src_l,
+                "scope": scope_l,
                 "claim": clean_claim,
                 "evidence": clean_ev,
                 "depends_on": deps,
@@ -419,19 +451,31 @@ def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
-def format_rollover_index(path: str | Path, *, max_facts: int = 12) -> str:
+def format_rollover_index(
+    path: str | Path,
+    *,
+    max_facts: int = 12,
+    scope: str | None = None,
+) -> str:
     """Emit a 1-line lazy rollover index plus pinned PROVEN/TESTED/REFUTED entries."""
     p = Path(os.path.expanduser(str(path)))
     data = load_ledger(p)
-    counts = ledger_counts(data)
+    entries: list[dict[str, Any]] = data.get("entries") or []
+    scope_part = ""
+    if scope is not None:
+        scope_l = scope.strip().lower()
+        if scope_l not in SCOPES:
+            raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(SCOPES)}")
+        entries = [e for e in entries if e.get("scope", DEFAULT_SCOPE) == scope_l]
+        scope_part = f" scope={scope_l}"
+    counts = ledger_counts({"entries": entries})
     name = str(data.get("name") or p.stem or "default")
     syn_part = f" synthetic={counts['synthetic']}" if counts["synthetic"] else ""
     hdr = (
-        f"[ledger:{name} proven={counts['proven']} tested={counts['tested']} "
+        f"[ledger:{name}{scope_part} proven={counts['proven']} tested={counts['tested']} "
         f"verified={counts['verified']} observed={counts['observed']}{syn_part} "
         f"refuted={counts['refuted']} invalidated={counts['invalidated']} file={p}]"
     )
-    entries: list[dict[str, Any]] = data.get("entries") or []
     pinned_active = [
         e for e in entries
         if e["status"] == "ACTIVE" and TIER_RANK[e["tier"]] >= PINNED_RANK

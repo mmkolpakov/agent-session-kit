@@ -14,6 +14,7 @@ from .adapters import SUPPORTED_AGENTS, SourceRoots, discover_session_files
 from .archive import (
     DEFAULT_ARCHIVE_DIR,
     GIT_ENV,
+    HANDOFF_VIEWS,
     build_handoff_markdown,
     list_archived_sessions,
     run_backup,
@@ -23,6 +24,8 @@ from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
 from .ledger import (
     DEFAULT_LEDGER_PATH,
+    DEFAULT_SCOPE,
+    SCOPES,
     SOURCES,
     SYNTHETIC_SOURCE,
     TIERS,
@@ -126,6 +129,9 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         refresh=not args.no_refresh,
         roots=SourceRoots(),
         ledger_path=args.ledger,
+        view=args.view,
+        grounding_path=args.grounding,
+        artifact_path=args.artifact,
     )
     if args.out == "-":
         sys.stdout.write(md)
@@ -182,6 +188,7 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
             oracle_hash=args.oracle_hash or "",
             entry_id=args.id,
             source=args.source,
+            scope=args.scope,
         )
         if args.json:
             print(json.dumps({"entry": entry, "invalidated": invalidated}, indent=2, ensure_ascii=False))
@@ -209,14 +216,20 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
                 print(f"  Cascade-invalidated dependents: {', '.join(invalidated)}")
         return 0
     if act == "index":
-        sys.stdout.write(format_rollover_index(args.file, max_facts=args.max_facts))
+        sys.stdout.write(format_rollover_index(args.file, max_facts=args.max_facts, scope=args.scope))
         return 0
     if act == "show":
         data = load_ledger(args.file)
+        if args.scope:
+            data = dict(data)
+            data["entries"] = [
+                e for e in (data.get("entries") or [])
+                if e.get("scope", DEFAULT_SCOPE) == args.scope
+            ]
         if args.json:
             print(json.dumps(data, indent=2, ensure_ascii=False))
         else:
-            sys.stdout.write(format_rollover_index(args.file, max_facts=100))
+            sys.stdout.write(format_rollover_index(args.file, max_facts=100, scope=args.scope))
         return 0
     raise ValueError(f"Unknown ledger command: {act}")
 
@@ -328,14 +341,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--limit", type=int, default=15)
     p_sr.set_defaults(func=_cmd_search)
 
-    p_ho = sub.add_parser("handoff", help="L2: export a compact cross-agent handoff Markdown brief.")
-    p_ho.add_argument("agent", choices=SUPPORTED_AGENTS)
+    p_ho = sub.add_parser("handoff", help="L2: export an author handoff or a blind review pack.")
+    p_ho.add_argument("agent", nargs="?", choices=SUPPORTED_AGENTS, default=None, help="Agent name (required for --view author).")
     p_ho.add_argument("session", nargs="?", default="latest", help="Session ID substring or 'latest'.")
     p_ho.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)
-    p_ho.add_argument("--turns", type=int, default=10, help="Number of recent turns (default 10).")
+    p_ho.add_argument("--turns", type=int, default=10, help="Number of recent turns (default 10; ignored in --view blind).")
     p_ho.add_argument("--out", default=".ai/handoff/current.md", help="Output path or '-' for stdout.")
     p_ho.add_argument("--no-refresh", action="store_true", help="Skip running backup before export.")
-    p_ho.add_argument("--ledger", default=None, help="Optional Verified+Refuted ledger JSON to prepend to the handoff brief.")
+    p_ho.add_argument("--ledger", default=None, help="Optional Verified+Refuted ledger JSON to include (filtered to world_grounding in --view blind).")
+    p_ho.add_argument("--view", choices=HANDOFF_VIEWS, default="author", help="author (default) or blind (strips author turns; requires world grounding).")
+    p_ho.add_argument("--grounding", default=None, help="Optional World / Audience Grounding Pack file to include (redacted + hashed).")
+    p_ho.add_argument("--artifact", default=None, help="Optional target artifact file under review (redacted + hashed).")
     p_ho.set_defaults(func=_cmd_handoff)
 
     p_led = sub.add_parser(
@@ -349,6 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_la.add_argument("claim", help="Short factual claim or rejected hypothesis.")
     p_la.add_argument("--tier", choices=TIERS, default="VERIFIED")
     p_la.add_argument("--source", choices=SOURCES, default="oracle", help="Provenance: oracle, human, or synthetic_audience (capped at OBSERVED).")
+    p_la.add_argument("--scope", choices=SCOPES, default=DEFAULT_SCOPE, help="Context plane: author_internal (default) or world_grounding (shared with blind views).")
     p_la.add_argument("--evidence", default="", help="Command output, exit code, SHA-256, or path:line.")
     p_la.add_argument("--depends-on", default="", help="Comma-separated parent entry IDs.")
     p_la.add_argument("--refuted", action="store_true", help="Record as REFUTED negative memory.")
@@ -369,9 +386,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_li = led_sub.add_parser("index", help="Emit a 1-line rollover index + pinned PROVEN/TESTED/REFUTED entries.")
     p_li.add_argument("--max-facts", type=int, default=12)
+    p_li.add_argument("--scope", choices=SCOPES, default=None, help="Optional filter: author_internal or world_grounding.")
     p_li.set_defaults(func=_cmd_ledger)
 
     p_ls2 = led_sub.add_parser("show", help="Show the full ledger (Markdown or --json).")
+    p_ls2.add_argument("--scope", choices=SCOPES, default=None, help="Optional filter: author_internal or world_grounding.")
     p_ls2.add_argument("--json", action="store_true")
     p_ls2.set_defaults(func=_cmd_ledger)
 
