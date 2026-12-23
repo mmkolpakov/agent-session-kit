@@ -1420,6 +1420,56 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(cyc_ir.dropped_items.get("tree_fallback_cycle"), 1)
             self.assertEqual(len(cyc_ir.turns), 2)
 
+            # Multi-line fragment aggregation (same uuid, parentUuid, type, sessionId) merges parts cleanly!
+            frag_f = os.path.join(tmp, "fragments.jsonl")
+            _write_jsonl(
+                frag_f,
+                [
+                    {"uuid": "u1", "parentUuid": None, "sessionId": "s1", "type": "user", "message": {"role": "user", "parts": [{"text": "Hello"}]}},
+                    {"uuid": "a1", "parentUuid": "u1", "sessionId": "s1", "type": "assistant", "timestamp": "2026-12-23T10:00:01Z", "message": {"role": "model", "parts": [{"text": "thinking", "thought": True}]}},
+                    {"uuid": "a1", "parentUuid": "u1", "sessionId": "s1", "type": "assistant", "timestamp": "2026-12-23T10:00:02Z", "model": "qwen3-coder-plus", "message": {"role": "model", "parts": [{"functionCall": {"name": "read_file"}}]}},
+                    {"uuid": "a1", "parentUuid": "u1", "sessionId": "s1", "type": "assistant", "timestamp": "2026-12-23T10:00:03Z", "message": {"role": "model", "parts": [{"text": "Merged answer."}]}},
+                ],
+            )
+            frag_ir = parse_qwen(frag_f)
+            self.assertEqual(len(frag_ir.turns), 2)
+            self.assertEqual(frag_ir.turns[1].text, "Merged answer.")
+            self.assertEqual(frag_ir.turns[1].model, "qwen3-coder-plus")
+            self.assertEqual(frag_ir.turns[1].timestamp, "2026-12-23T10:00:03Z")
+            self.assertEqual(frag_ir.dropped_items.get("thought_block"), 1)
+            self.assertEqual(frag_ir.dropped_items.get("tool_call"), 1)
+            self.assertIsNone(frag_ir.dropped_items.get("tree_fallback_conflicting_parent_uuid"))
+
+            # /rewind-then-exit: trailing system:rewind leaf pointing back to u1 drops abandoned branch even with no new user turn,
+            # and trailing non-conversation subtype (session_sources_snapshot) does not hijack leaf selection!
+            rw_f = os.path.join(tmp, "rewind_exit.jsonl")
+            _write_jsonl(
+                rw_f,
+                [
+                    {"uuid": "u1", "parentUuid": None, "sessionId": "s2", "type": "user", "message": {"role": "user", "parts": [{"text": "Keep me"}]}},
+                    {"uuid": "a_dead", "parentUuid": "u1", "sessionId": "s2", "type": "assistant", "message": {"role": "model", "parts": [{"text": "Drop me"}]}},
+                    {"uuid": "rw1", "parentUuid": "u1", "sessionId": "s2", "type": "system", "subtype": "rewind"},
+                    {"type": "system", "subtype": "session_sources_snapshot"},
+                    {"uuid": "snap1", "parentUuid": "a_dead", "sessionId": "s2", "type": "system", "subtype": "session_sources_snapshot"},
+                ],
+            )
+            rw_ir = parse_qwen(rw_f)
+            self.assertEqual([t.text for t in rw_ir.turns], ["Keep me"])
+            self.assertEqual(rw_ir.dropped_items.get("branched_record"), 1)
+
+            # Disprover regression: parts truncation (>5000 parts across fragments) MUST record diagnostic counter
+            trunc_f = os.path.join(tmp, "parts_trunc.jsonl")
+            _write_jsonl(
+                trunc_f,
+                [
+                    {"uuid": "p1", "parentUuid": None, "sessionId": "s3", "type": "assistant", "message": {"role": "model", "parts": [{"text": "a"}] * 3000}},
+                    {"uuid": "p1", "parentUuid": None, "sessionId": "s3", "type": "assistant", "message": {"role": "model", "parts": [{"text": "b"}] * 3000}},
+                ],
+            )
+            trunc_ir = parse_qwen(trunc_f)
+            self.assertEqual(trunc_ir.dropped_items.get("parts_truncated"), 1000)
+
+            # Conflicting duplicate UUID (different parentUuid or type) falls back safely with diagnostic counter
             dup_f = os.path.join(tmp, "dup.jsonl")
             _write_jsonl(
                 dup_f,
@@ -1429,7 +1479,7 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 ],
             )
             dup_ir = parse_qwen(dup_f)
-            self.assertEqual(dup_ir.dropped_items.get("tree_fallback_duplicate_uuid"), 1)
+            self.assertEqual(dup_ir.dropped_items.get("tree_fallback_conflicting_parent_uuid"), 1)
             self.assertEqual(len(dup_ir.turns), 2)
 
             dang_f = os.path.join(tmp, "dangling.jsonl")
@@ -1462,38 +1512,68 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 roots.qwen_dir, roots.gigacode_dir
             )
 
-            # Pack active Qwen chat (must capture both .jsonl and .runtime.json sidecar)
+            # Add extra Qwen 0.31 sidecars (.cwd.json, .title.json) plus a symlink and hardlink sidecar (must be skipped!)
+            q_chats = os.path.dirname(qwen_chat)
+            with open(os.path.join(q_chats, "qwen-synth-001.cwd.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "cwd": "/home/alice/work/demo", "neighbor": "/home/alice/work/demo2"}, fh)
+            with open(os.path.join(q_chats, "qwen-synth-001.title.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "displayName": "Demo"}, fh)
+            outside_secret = os.path.join(tmp, "outside.txt")
+            with open(outside_secret, "w", encoding="utf-8") as fh:
+                fh.write("DO_NOT_PACK")
+            os.symlink(outside_secret, os.path.join(q_chats, "qwen-synth-001.branch.json"))
+            os.link(outside_secret, os.path.join(q_chats, "qwen-synth-001.pr.json"))
+
+            # Pack active Qwen chat (must capture .jsonl + legitimate sidecars, reporting skipped symlink & hardlink!)
             bundle_q = os.path.join(tmp, "qwen.askit.tar.gz")
             res_pack_q = pack_session("qwen", qwen_chat, bundle_q, roots=roots)
-            self.assertEqual(res_pack_q.files_packed, 2)
+            self.assertEqual(res_pack_q.files_packed, 4)
+            self.assertEqual(len(res_pack_q.skipped_sidecars), 2)
+            self.assertTrue(any("qwen-synth-001.branch.json:non_regular_or_symlink" == s for s in res_pack_q.skipped_sidecars))
+            self.assertTrue(any(s.startswith("qwen-synth-001.pr.json:hardlink(") for s in res_pack_q.skipped_sidecars))
             with tarfile.open(bundle_q, "r:gz") as tf:
                 mf = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+            self.assertEqual(mf.get("skipped_sidecars"), res_pack_q.skipped_sidecars)
             self.assertEqual(mf["default_target_subdir"], ".qwen/projects/-home-alice-work-demo/chats")
             self.assertEqual(
                 sorted(f["relpath"] for f in mf["files"]),
-                ["qwen-synth-001.jsonl", "qwen-synth-001.runtime.json"],
+                [
+                    "qwen-synth-001.cwd.json",
+                    "qwen-synth-001.jsonl",
+                    "qwen-synth-001.runtime.json",
+                    "qwen-synth-001.title.json",
+                ],
             )
 
-            # Restore with --target-home + --target-cwd remaps escaped project slug AND embedded paths in both files
+            # Restore with --target-home + --target-cwd remaps escaped project slug AND boundary-aware paths
             restored_home = os.path.join(tmp, "restored_home")
             res_q = restore_bundle(
                 bundle_q,
                 target_home=restored_home,
                 target_cwd="/srv/bob/demo",
             )
-            self.assertEqual(len(res_q.files_restored), 2)
+            self.assertEqual(len(res_q.files_restored), 4)
             remapped_jsonl = os.path.join(
                 restored_home, ".qwen", "projects", "-srv-bob-demo", "chats", "qwen-synth-001.jsonl"
             )
             remapped_rt = os.path.join(
                 restored_home, ".qwen", "projects", "-srv-bob-demo", "chats", "qwen-synth-001.runtime.json"
             )
+            remapped_cwd = os.path.join(
+                restored_home, ".qwen", "projects", "-srv-bob-demo", "chats", "qwen-synth-001.cwd.json"
+            )
             self.assertTrue(os.path.isfile(remapped_jsonl))
             self.assertTrue(os.path.isfile(remapped_rt))
+            self.assertTrue(os.path.isfile(remapped_cwd))
             with open(remapped_jsonl, encoding="utf-8") as fh:
                 self.assertIn("/srv/bob/demo", fh.read())
             with open(remapped_rt, encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh)["cwd"], "/srv/bob/demo")
+            with open(remapped_cwd, encoding="utf-8") as fh:
+                cwd_doc = json.load(fh)
+            self.assertEqual(cwd_doc["cwd"], "/srv/bob/demo")
+            # Boundary-aware remap: /home/alice/work/demo2 must NOT be corrupted!
+            self.assertEqual(cwd_doc["neighbor"], "/home/alice/work/demo2")
 
             # Explicitly packing an archived file preserves chats/archive/ on restore with --target-cwd
             bundle_arch = os.path.join(tmp, "qwen_arch.askit.tar.gz")
@@ -1605,7 +1685,7 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(r3.turns_converted, 4)
             self.assertIn("gigacode --resume", r3.resume_hint)
             self.assertIn(".gigacode/projects/-home-alice-work-demo/chats/", r3.resume_hint)
-            self.assertTrue(any("schema-verified" in w for w in r3.warnings))
+            self.assertTrue(any("live-verified" in w for w in r3.warnings))
             self.assertFalse(os.path.exists(out_giga[:-6] + ".runtime.json"))
             with open(out_giga, encoding="utf-8") as fh:
                 emitted = [json.loads(line) for line in fh if line.strip()]
@@ -1656,6 +1736,61 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             with open(sur_out, encoding="utf-8") as fh:
                 sur_rec = json.loads(fh.readline())
             self.assertEqual(sur_rec["message"]["parts"][0]["text"], "bad ? end")
+
+
+            # 7) L3 --target-cwd + --install atomic placement + symlink guard
+            inst_home = os.path.join(tmp, "install_home")
+            os.makedirs(inst_home, exist_ok=True)
+            r_inst = convert_session(
+                "claude",
+                "qwen",
+                claude_transcript,
+                target_cwd="/srv/new/project",
+                install=True,
+                target_home=inst_home,
+            )
+            self.assertTrue(os.path.isfile(r_inst.installed_path))
+            self.assertEqual(r_inst.output_path, r_inst.installed_path)
+            self.assertEqual(stat.S_IMODE(os.stat(r_inst.installed_path).st_mode), 0o600)
+            self.assertIn(
+                os.path.join(".qwen", "projects", "-srv-new-project", "chats", f"{r_inst.session_id}.jsonl"),
+                r_inst.installed_path,
+            )
+            inst_ir = parse_qwen(r_inst.installed_path)
+            self.assertEqual(inst_ir.cwd, "/srv/new/project")
+            self.assertEqual(len(inst_ir.turns), 2)
+
+            # Refuse installing through symlinked parent directory
+            bad_home = os.path.join(tmp, "bad_home")
+            os.makedirs(bad_home, exist_ok=True)
+            real_elsewhere = os.path.join(tmp, "elsewhere")
+            os.makedirs(real_elsewhere, exist_ok=True)
+            os.symlink(real_elsewhere, os.path.join(bad_home, ".qwen"))
+            with self.assertRaises(ValueError):
+                convert_session(
+                    "claude",
+                    "qwen",
+                    claude_transcript,
+                    target_cwd="/srv/new/project",
+                    install=True,
+                    target_home=bad_home,
+                )
+
+            # CLI convert --install --target-cwd smoke
+            rc_inst = cli_main(
+                [
+                    "convert",
+                    "claude",
+                    "gigacode",
+                    claude_transcript,
+                    "--target-cwd",
+                    "/srv/new/project",
+                    "--target-home",
+                    inst_home,
+                    "--install",
+                ]
+            )
+            self.assertEqual(rc_inst, 0)
 
 
 if __name__ == "__main__":

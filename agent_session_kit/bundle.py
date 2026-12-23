@@ -8,6 +8,8 @@ import io
 import json
 import os
 import posixpath
+import re
+import stat
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -33,6 +35,49 @@ PARSER_FORMAT_VERSIONS: dict[str, int] = {
     "gigacode": 1,
 }
 TEXT_EXTENSIONS = {".jsonl", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}
+# Official session sidecar suffixes audited from @qwen-code/qwen-code@0.31.0 & gigacode-cli@26.11.141
+QWEN_SIDECAR_SUFFIXES = (
+    ".runtime.json",
+    ".cwd.json",
+    ".title.json",
+    ".branch.json",
+    ".worktree.json",
+    ".recency.json",
+    ".prompt-time.json",
+    ".attribution.json",
+    ".telemetry.json",
+    ".artifacts.json",
+    ".goal.json",
+    ".pr.json",
+    ".bookmarks.json",
+)
+MAX_SIDECAR_BYTES = 16 * 1024 * 1024
+
+
+def _read_regular_file_nofollow(path: str, *, max_bytes: int | None = None, require_single_link: bool = False) -> tuple[bytes, int]:
+    """Read a regular file without following symlinks (O_NOFOLLOW + fstat)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise BundleError(f"Refusing to read unsafe or missing file {path!r}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BundleError(f"Refusing to pack non-regular file: {path!r}")
+        if require_single_link and st.st_nlink != 1:
+            raise BundleError(f"Refusing to pack hardlinked sidecar file (st_nlink={st.st_nlink}): {path!r}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise BundleError(f"Sidecar file exceeds {max_bytes} byte safety cap: {path!r}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1 if max_bytes is not None else -1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise BundleError(f"Sidecar file exceeds {max_bytes} byte safety cap: {path!r}")
+        return data, int(st.st_mtime)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 class BundleError(RuntimeError):
@@ -48,6 +93,7 @@ class PackResult:
     total_bytes: int
     redacted: bool
     format_version: int = 1
+    skipped_sidecars: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -88,8 +134,8 @@ def _resolve_session_source(agent: str, session_ref: str, roots: SourceRoots) ->
 
 def _collect_files(
     agent: str, transcript_path: str, roots: SourceRoots, include_artifacts: bool
-) -> tuple[str, str, list[tuple[str, str]]]:
-    """Return (session_id, default_target_subdir, list[(abs_src, relpath)])."""
+) -> tuple[str, str, list[tuple[str, str]], list[str]]:
+    """Return (session_id, default_target_subdir, list[(abs_src, relpath)], skipped_sidecars)."""
     transcript_path = os.path.abspath(transcript_path)
     if agent == "antigravity":
         conv_dir = os.path.dirname(os.path.dirname(os.path.dirname(transcript_path)))
@@ -107,7 +153,7 @@ def _collect_files(
                 full = os.path.join(conv_dir, fn)
                 if os.path.isfile(full) and fn.endswith(".md"):
                     entries.append((full, fn))
-        return session_id, default_subdir, entries
+        return session_id, default_subdir, entries, []
 
     if agent == "codex":
         session_id = os.path.splitext(os.path.basename(transcript_path))[0]
@@ -125,13 +171,13 @@ def _collect_files(
             if rel_from_codex
             else posixpath.join(".codex", "sessions")
         )
-        return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))]
+        return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))], []
 
     if agent == "claude":
         session_id = os.path.splitext(os.path.basename(transcript_path))[0]
         project_dir_name = os.path.basename(os.path.dirname(transcript_path))
         default_subdir = posixpath.join(".claude", "projects", project_dir_name)
-        return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))]
+        return session_id, default_subdir, [(transcript_path, os.path.basename(transcript_path))], []
 
     if agent in QWEN_FAMILY_AGENTS:
         session_id = os.path.splitext(os.path.basename(transcript_path))[0]
@@ -148,10 +194,25 @@ def _collect_files(
         dot_root = ".qwen" if agent == "qwen" else ".gigacode"
         default_subdir = posixpath.join(dot_root, "projects", project_dir_name, chat_tail)
         files_out = [(transcript_path, os.path.basename(transcript_path))]
-        sidecar = os.path.join(parent, f"{session_id}.runtime.json")
-        if os.path.isfile(sidecar):
-            files_out.append((sidecar, os.path.basename(sidecar)))
-        return session_id, default_subdir, files_out
+        skipped: list[str] = []
+        for suffix in QWEN_SIDECAR_SUFFIXES:
+            sidecar_name = f"{session_id}{suffix}"
+            sidecar = os.path.join(parent, sidecar_name)
+            try:
+                st = os.lstat(sidecar)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                skipped.append(f"{sidecar_name}:non_regular_or_symlink")
+                continue
+            if st.st_nlink != 1:
+                skipped.append(f"{sidecar_name}:hardlink(nlink={st.st_nlink})")
+                continue
+            if st.st_size > MAX_SIDECAR_BYTES:
+                skipped.append(f"{sidecar_name}:exceeds_size_cap({st.st_size})")
+                continue
+            files_out.append((sidecar, sidecar_name))
+        return session_id, default_subdir, files_out, skipped
 
     raise BundleError(f"Unsupported agent: {agent!r}")
 
@@ -173,7 +234,7 @@ def pack_session(
     roots = roots or SourceRoots()
     transcript_path = _resolve_session_source(agent, session_ref, roots)
     ir = parse_session(agent, transcript_path)
-    session_id, default_subdir, file_list = _collect_files(
+    session_id, default_subdir, file_list, skipped_sidecars = _collect_files(
         agent, transcript_path, roots, include_artifacts=include_artifacts
     )
     if not file_list:
@@ -188,13 +249,21 @@ def pack_session(
 
     for src_abs, relpath in file_list:
         arcname = posixpath.join("data", relpath)
-        with open(src_abs, "rb") as fh:
-            raw = fh.read()
+        is_qwen_sidecar = agent in QWEN_FAMILY_AGENTS and relpath.endswith(".json")
+        if is_qwen_sidecar:
+            raw, mtime = _read_regular_file_nofollow(
+                src_abs,
+                max_bytes=MAX_SIDECAR_BYTES,
+                require_single_link=True,
+            )
+        else:
+            with open(src_abs, "rb") as fh:
+                raw = fh.read()
+            mtime = int(os.path.getmtime(src_abs))
         ext = os.path.splitext(src_abs)[1].lower()
         if redact and ext in TEXT_EXTENSIONS:
             raw = redact_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
         digest = _sha256_bytes(raw)
-        mtime = int(os.path.getmtime(src_abs))
         manifest_files.append(
             {
                 "arcname": arcname,
@@ -220,6 +289,8 @@ def pack_session(
         "redacted": redact,
         "files": manifest_files,
     }
+    if skipped_sidecars:
+        manifest["skipped_sidecars"] = skipped_sidecars
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
 
     out_abs = os.path.abspath(os.path.expanduser(out_path))
@@ -249,6 +320,7 @@ def pack_session(
         total_bytes=total_bytes,
         redacted=redact,
         format_version=fmt_ver,
+        skipped_sidecars=skipped_sidecars,
     )
 
 
@@ -291,7 +363,9 @@ def _apply_remaps(raw: bytes, relpath: str, remaps: list[tuple[str, str]]) -> by
         return raw
     for src, dst in remaps:
         if src and dst and src != dst:
-            text = text.replace(src, dst)
+            # Path-boundary-aware replacement so `/a/proj` does not corrupt `/a/project2`
+            pattern = re.compile(re.escape(src) + r"(?=$|[^A-Za-z0-9_.-])")
+            text = pattern.sub(lambda _m, rep=dst: rep, text)
     return text.encode("utf-8")
 
 

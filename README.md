@@ -34,9 +34,9 @@ Agent transcripts are not losslessly portable across tools. Provider-signed thin
 
 | Level | Commands | Scope | Fidelity | Limitations |
 |---|---|---|---|---|
-| **L1 — Machine-to-Machine** | `pack`, `restore` | Same agent across machines (`Antigravity`, `Codex`, `Claude Code`, `Qwen Code`, `GigaCode`) | Raw native files + `manifest.json` (`sha256` per file) + optional `$HOME` / workspace path remap (including escaped project dirs & sidecar `.runtime.json`) | Raw bundles are not redacted by default; encrypt before transferring over untrusted storage |
+| **L1 — Machine-to-Machine** | `pack`, `restore` | Same agent across machines (`Antigravity`, `Codex`, `Claude Code`, `Qwen Code`, `GigaCode`) | Raw native files + `manifest.json` (`sha256` per file) + boundary-aware `$HOME` / workspace path remap (including escaped project dirs & all official Qwen/GigaCode sidecars with symlink/hardlink guards) | Raw bundles are not redacted by default; encrypt before transferring over untrusted storage |
 | **L2 — Cross-Agent Archive, Handoff & Fact Ledger** | `backup`, `list`, `search`, `handoff`, `ledger` | Any agent to any agent via redacted Markdown digests + lossless Verified/Refuted JSON ledger | Readable turns + tiered facts (`PROVEN > TESTED > VERIFIED > OBSERVED`), negative memory (`REFUTED`), transitive `depends_on` invalidation, and lazy 1-line rollover index | Prose turns are clipped to keep the Git archive compact; put durable ground truth in `ledger` |
-| **L3 — Format Convert (`experimental`)** | `convert` | `Antigravity / Codex / Claude Code / Qwen Code / GigaCode -> Codex / Claude Code / Qwen Code / GigaCode` JSONL via canonical IR | Text user/assistant turns preserved (`Codex 0.178+` live-verified with `codex exec resume`; `Claude Code 2.1+` live-verified with `claude -p --resume`; `Qwen Code` / `GigaCode` schema-verified against `ChatRecordingService`); prints explicit loss report + resume hint | Drops tool calls/results, provider `thinking_signature`, `thought` blocks, non-active rewind branches, and encrypted reasoning blocks |
+| **L3 — Format Convert (`experimental`, lossy)** | `convert` | `Antigravity / Codex / Claude Code / Qwen Code / GigaCode -> Codex / Claude Code / Qwen Code / GigaCode` JSONL via canonical IR (supports `--target-cwd` & atomic `--install`) | Text user/assistant turns preserved (`Codex 0.178+` live-verified with `codex exec resume`; `Claude Code 2.1+` live-verified with `claude -p --resume`; `Qwen Code 0.31+` live-verified with `qwen --resume -p`; `GigaCode 26.11+` live-verified with `gigacode sessions list` + native `SessionService.loadSession()`); prints explicit loss report + resume hint | Lossy by nature: drops tool calls/results, provider `thinking_signature`, `thought` blocks, non-active rewind branches, and encrypted reasoning blocks |
 
 ## Requirements
 
@@ -125,16 +125,21 @@ agent-session-kit metrics --hours 24
 
 > **Blind to Author ≠ Blind to World:** `--view blind` strips author rationale and transcript turns while requiring external world grounding (`--grounding` or `ACTIVE` `--scope world_grounding` facts). Entries with `--source synthetic_audience` are hard-capped at `OBSERVED`, blocked from writing to `--scope world_grounding`, and tagged `[SYNTHETIC · NOT EVIDENCE]` until promoted with evidence by `--source oracle` or `--source human`.
 
-### L3: Experimental JSONL conversion (`Antigravity / Codex / Claude -> Codex / Claude`)
+### L3: Experimental JSONL conversion (`Antigravity / Codex / Claude / Qwen / GigaCode -> Codex / Claude / Qwen / GigaCode`)
 
 ```bash
+# Convert to a standalone file
 agent-session-kit convert antigravity codex \
   ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl \
   --max-turns 20 --model-provider bifrost \
   --out /tmp/converted-codex.jsonl
+
+# Or install directly into the target CLI's canonical project chat directory for a target repo
+agent-session-kit convert codex qwen ~/.codex/sessions/.../rollout.jsonl \
+  --target-cwd /path/to/repo --install
 ```
 
-The command prints a loss report listing dropped non-portable items (`tool_call`, `tool_result`, `thinking_signature`, `encrypted_reasoning`) and the exact placement and resume hint (`rollout-...-<session_id>.jsonl` + `codex exec resume` for Codex, or `~/.claude/projects/<escaped_cwd>/<session_id>.jsonl` + `claude --resume` for Claude Code). For harnesses with strict versioned/compressed session stores such as DeepSeek Harness (`dsh`), rely on L2 Markdown `handoff` piped to stdin (`dsh headless -`) rather than synthetic JSONL rewriting.
+The command prints a loss report listing dropped non-portable items (`tool_call`, `tool_result`, `thinking_signature`, `encrypted_reasoning`) and the exact placement and resume hint (or installs directly via `--install` with atomic `0600` writes and symlink/overwrite guards). For harnesses with strict versioned/compressed session stores such as DeepSeek Harness (`dsh`), rely on L2 Markdown `handoff` piped to stdin (`dsh headless -`) rather than synthetic JSONL rewriting.
 
 ### Diagnostics
 
@@ -166,13 +171,13 @@ For multi-provider local AI gateway routing (Bifrost) and cross-agent provider p
 
 Status legend: **`built-in`** = handled by `askit` directly (`L1`/`L2`/`L3`) · **`external`** = delegated to the harness's own CLI/plugin or upstream tool.
 
-| Source ↓ / Target → | Antigravity | Codex CLI (`0.178+`) | Claude Code (`2.1+`) | Qwen Code CLI | GigaCode CLI | DeepSeek Harness (`dsh`) |
+| Source ↓ / Target → | Antigravity | Codex CLI (`0.178+`) | Claude Code (`2.1+`) | Qwen Code CLI (`0.31+`) | GigaCode CLI (`26.11+`) | DeepSeek Harness (`dsh`) |
 |---|---|---|---|---|---|---|
-| **Antigravity** | `built-in` **L1** *(live-verified)* | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` *(live-verified)* |
-| **Codex CLI** | `built-in` **L2** `handoff` | `built-in` **L1** *(unit-tested)* | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` |
-| **Claude Code** | `built-in` **L2** `handoff` | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L1** *(unit-tested)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` |
-| **Qwen Code CLI** | `built-in` **L2** `handoff` | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L1** *(unit-tested)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` |
-| **GigaCode CLI** | `built-in` **L2** `handoff` | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L3** *(schema-verified, exp.)* | `built-in` **L1** *(unit-tested)* | `built-in` **L2** `handoff` → `dsh headless -` |
+| **Antigravity** | `built-in` **L1** *(live-verified)* | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L3** *(live-verified, exp.)* | `built-in` **L3** *(CLI-loader verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` *(live-verified)* |
+| **Codex CLI** | `built-in` **L2** `handoff` | `built-in` **L1** *(unit-tested)* | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L3** *(live-verified `--resume`, exp.)* | `built-in` **L3** *(CLI-loader verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` |
+| **Claude Code** | `built-in` **L2** `handoff` | `built-in` **L3** *(live-verified `rc=0`, exp.)* | `built-in` **L1** *(unit-tested)* | `built-in` **L3** *(live-verified, exp.)* | `built-in` **L3** *(CLI-loader verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` |
+| **Qwen Code CLI** | `built-in` **L2** `handoff` | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L1** *(live-verified sidecars)* | `built-in` **L3** *(CLI-loader verified, exp.)* | `built-in` **L2** `handoff` → `dsh headless -` |
+| **GigaCode CLI** | `built-in` **L2** `handoff` | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L3** *(unit-tested, exp.)* | `built-in` **L3** *(live-verified, exp.)* | `built-in` **L1** *(CLI-loader verified)* | `built-in` **L2** `handoff` → `dsh headless -` |
 | **DeepSeek Harness** | `external` (`dsh-session-log-export`) | `external` | `external` | `external` | `external` | `external` (native `dsh --session-id`) |
 
 ## Upstream Alternatives and Kill-Switch

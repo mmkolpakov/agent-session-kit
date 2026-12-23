@@ -173,11 +173,17 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         redact=args.redact,
         max_turns=args.max_turns,
         model_provider=args.model_provider,
+        target_cwd=args.target_cwd,
+        install=args.install,
+        target_home=args.target_home,
+        force=args.force,
     )
     print(
         f"[EXPERIMENTAL] Converted {report.source_agent} -> {report.target_agent}: "
         f"{report.turns_converted} turns written to {report.output_path}"
     )
+    if report.installed_path and report.installed_path != report.output_path:
+        print(f"  Installed: {report.installed_path}")
     if report.session_id:
         print(f"  Session ID: {report.session_id}")
     if report.resume_hint:
@@ -609,7 +615,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("source_agent", choices=CONVERTIBLE_SOURCES)
     p_cv.add_argument("target_agent", choices=CONVERTIBLE_TARGETS)
     p_cv.add_argument("input", help="Source JSONL transcript file.")
-    p_cv.add_argument("--out", required=True, help="Output JSONL path.")
+    p_cv.add_argument("--out", default=None, help="Output JSONL path (optional when --install is set).")
+    p_cv.add_argument("--install", action="store_true", help="Install converted JSONL directly into target agent session root.")
+    p_cv.add_argument("--target-cwd", default=None, help="Override workspace cwd in converted transcript and install path.")
+    p_cv.add_argument("--target-home", default=None, help="Target $HOME for --install (default: ~).")
+    p_cv.add_argument("--force", action="store_true", help="Allow --install to overwrite an existing file.")
     p_cv.add_argument("--redact", action="store_true", help="Redact secrets during conversion.")
     p_cv.add_argument("--max-turns", type=int, default=None, help="Keep only the last N text turns.")
     p_cv.add_argument(

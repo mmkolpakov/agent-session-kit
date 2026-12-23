@@ -12,6 +12,18 @@ from typing import Any
 
 SUPPORTED_AGENTS = ("antigravity", "codex", "claude", "qwen", "gigacode")
 QWEN_FAMILY_AGENTS = ("qwen", "gigacode")
+# Audited against @qwen-code/qwen-code@0.31.0 (chunk-DHAMKCLV.js) and gigacode-cli@26.11.141 (c-TVJ2HEHX.js)
+QWEN_NON_CONVERSATION_SUBTYPES = frozenset(
+    {
+        "session_sources_snapshot",
+        "generated_ui_state",
+        "managed_session_header_v1",
+        "managed_session_event_v1",
+        "managed_session_commit_v1",
+        "managed_session_snapshot_base_v1",
+    }
+)
+MAX_QWEN_PARTS_PER_RECORD = 5000
 
 
 @dataclass
@@ -341,12 +353,81 @@ def _extract_qwen_parts_text(parts: Any, ir: SessionIR) -> str:
     return "\n".join(chunks)
 
 
+def _is_qwen_conversation_record(rec: dict[str, Any]) -> bool:
+    """Mirror Qwen Code 0.31 / GigaCode 26.11 `isTranscriptConversationRecord`."""
+    if rec.get("type") == "system":
+        st = rec.get("subtype")
+        if isinstance(st, str) and (
+            st in QWEN_NON_CONVERSATION_SUBTYPES or st.startswith("artifact_")
+        ):
+            return False
+    return True
+
+
+def _norm_parent_uuid(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, str):
+        return val
+    return str(val)
+
+
+def _aggregate_qwen_fragments(fragments: list[dict[str, Any]], ir: SessionIR) -> dict[str, Any]:
+    """Mirror Qwen Code `aggregateTranscriptRecordFragments` (position-stable merge)."""
+    first = fragments[0]
+    if len(fragments) == 1:
+        return first
+    base = dict(first)
+    first_msg = first.get("message")
+    merged_parts: list[Any] = []
+    msg_role: str | None = None
+    if isinstance(first_msg, dict):
+        if isinstance(first_msg.get("role"), str):
+            msg_role = first_msg["role"]
+        first_parts = first_msg.get("parts")
+        if isinstance(first_parts, list):
+            if len(first_parts) > MAX_QWEN_PARTS_PER_RECORD:
+                ir.note_dropped("parts_truncated", len(first_parts) - MAX_QWEN_PARTS_PER_RECORD)
+            merged_parts.extend(first_parts[:MAX_QWEN_PARTS_PER_RECORD])
+    for rec in fragments[1:]:
+        rec_msg = rec.get("message")
+        if isinstance(rec_msg, dict):
+            if msg_role is None and isinstance(rec_msg.get("role"), str):
+                msg_role = rec_msg["role"]
+            rec_parts = rec_msg.get("parts")
+            if isinstance(rec_parts, list):
+                room = MAX_QWEN_PARTS_PER_RECORD - len(merged_parts)
+                if room > 0:
+                    merged_parts.extend(rec_parts[:room])
+                if len(rec_parts) > room:
+                    ir.note_dropped("parts_truncated", len(rec_parts) - max(room, 0))
+        if rec.get("model") and not base.get("model"):
+            base["model"] = rec["model"]
+        if rec.get("usageMetadata"):
+            base["usageMetadata"] = rec["usageMetadata"]
+        rec_ts = rec.get("timestamp")
+        base_ts = base.get("timestamp")
+        if isinstance(rec_ts, str) and rec_ts and (not isinstance(base_ts, str) or not base_ts or rec_ts > base_ts):
+            base["timestamp"] = rec_ts
+    if isinstance(first_msg, dict) or merged_parts or msg_role is not None:
+        new_msg = dict(first_msg) if isinstance(first_msg, dict) else {}
+        if msg_role is not None:
+            new_msg["role"] = msg_role
+        new_msg["parts"] = merged_parts
+        base["message"] = new_msg
+    return base
+
+
 def _resolve_qwen_active_chain(records: list[dict[str, Any]], ir: SessionIR) -> list[dict[str, Any]]:
     """Resolve the active linear branch from a Qwen/GigaCode `uuid`/`parentUuid` tree.
 
-    Walks through ALL record types (including `tool_result` and `system`) so tool turns never
-    sever the chain. Falls back safely to file order with a diagnostic counter if records lack
-    UUIDs, contain duplicate UUIDs, cycles, or dangling parent links.
+    Mirrors Qwen Code 0.31 / GigaCode 26.11 `prepareTranscriptRecords`:
+    - Aggregates multi-line fragments sharing the same `(uuid, parentUuid, type, sessionId)`
+      in position-stable order (streaming turns emit multiple JSONL lines per UUID).
+    - Selects the last conversation-eligible leaf in file order (including `system:rewind`
+      and `tool_result` so rewinding without a follow-up prompt still drops abandoned branches).
+    - Walks through ALL record types with cycle, conflicting-parent, and dangling-parent guards,
+      falling back safely to file order with diagnostic counters on malformed trees.
     """
     if not records:
         return []
@@ -354,30 +435,44 @@ def _resolve_qwen_active_chain(records: list[dict[str, Any]], ir: SessionIR) -> 
     if not uuid_records:
         return records
 
-    by_uuid: dict[str, dict[str, Any]] = {}
+    fragments_by_uuid: dict[str, list[dict[str, Any]]] = {}
+    conv_records: list[dict[str, Any]] = []
     for rec in records:
+        if not _is_qwen_conversation_record(rec):
+            continue
         u = rec.get("uuid")
         if not isinstance(u, str) or not u.strip():
-            # Mixed records with/without UUIDs -> keep file order safely
             ir.note_dropped("tree_fallback_file_order")
             return records
-        if u in by_uuid:
-            ir.note_dropped("tree_fallback_duplicate_uuid")
-            return records
-        by_uuid[u] = rec
+        conv_records.append(rec)
+        existing = fragments_by_uuid.get(u)
+        if existing is None:
+            fragments_by_uuid[u] = [rec]
+        else:
+            head = existing[0]
+            if (
+                _norm_parent_uuid(head.get("parentUuid")) != _norm_parent_uuid(rec.get("parentUuid"))
+                or head.get("type") != rec.get("type")
+                or head.get("sessionId") != rec.get("sessionId")
+            ):
+                ir.note_dropped("tree_fallback_conflicting_parent_uuid")
+                return records
+            existing.append(rec)
 
-    # Pick the latest user/assistant leaf in append-only file order.
-    leaf: dict[str, Any] | None = None
-    for rec in reversed(records):
-        if rec.get("type") in ("user", "assistant"):
-            leaf = rec
-            break
-    if leaf is None:
+    if not conv_records:
         return records
+
+    # Aggregate compatible fragments per UUID (position-stable at first occurrence).
+    by_uuid: dict[str, dict[str, Any]] = {
+        u: _aggregate_qwen_fragments(frags, ir) for u, frags in fragments_by_uuid.items()
+    }
+
+    # Pick the last conversation-eligible record in file order (exact upstream `selectTranscriptLeaf` semantics).
+    leaf_uuid = conv_records[-1]["uuid"]
 
     chain_rev: list[dict[str, Any]] = []
     visited: set[str] = set()
-    curr: dict[str, Any] | None = leaf
+    curr: dict[str, Any] | None = by_uuid.get(leaf_uuid)
     while curr is not None:
         cu = curr["uuid"]
         if cu in visited:
@@ -393,8 +488,8 @@ def _resolve_qwen_active_chain(records: list[dict[str, Any]], ir: SessionIR) -> 
             return records
         curr = by_uuid[pu]
 
-    if len(chain_rev) < len(records):
-        ir.note_dropped("branched_record", len(records) - len(chain_rev))
+    if len(chain_rev) < len(by_uuid):
+        ir.note_dropped("branched_record", len(by_uuid) - len(chain_rev))
     chain_rev.reverse()
     return chain_rev
 
