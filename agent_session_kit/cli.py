@@ -24,6 +24,7 @@ from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
 from .cycle import (
     DEFAULT_CYCLE_PATH,
+    ack_cycle,
     format_cycle_status,
     load_cycle_state,
     record_cycle,
@@ -41,8 +42,12 @@ from .ledger import (
     load_ledger,
     refute_entry,
 )
+from .metrics import collect_session_metrics, format_metrics_markdown
 from .notice import (
+    AUTHORITIES,
+    DEFAULT_NAMESPACE,
     DEFAULT_NOTICES_PATH,
+    DEFAULT_TTL_HOURS,
     NOTICE_TAGS,
     format_notices_markdown,
     list_notices,
@@ -261,6 +266,7 @@ def _cmd_cycle(args: argparse.Namespace) -> int:
             oracle_exit=args.oracle_exit,
             oracle_stderr=args.oracle_stderr or "",
             irreversible=args.irreversible,
+            contract_path=args.contract,
             note=args.note or "",
         )
         if args.json:
@@ -270,6 +276,20 @@ def _cmd_cycle(args: argparse.Namespace) -> int:
                 f"[{entry['decision']}] cycle={entry['cycle']} reason={entry['reason']} "
                 f"art={entry['artifact_hash']} defects={len(entry['defects'])} oracle={entry['oracle_exit']}"
             )
+        return 0
+    if act == "ack":
+        entry = ack_cycle(
+            args.file,
+            actor=args.actor,
+            reason=args.reason,
+            signature_file=args.signature,
+            allowed_signers=args.allowed_signers,
+        )
+        if args.json:
+            print(json.dumps(entry, indent=2, ensure_ascii=False))
+        else:
+            sig_st = (entry.get("ack") or {}).get("signature", {}).get("status", "unsigned-local")
+            print(f"[ACK:{sig_st}] cycle={entry['cycle']} actor={args.actor} reason={args.reason}")
         return 0
     if act == "status":
         if args.json:
@@ -291,25 +311,60 @@ def _cmd_notice(args: argparse.Namespace) -> int:
             args.message,
             path=args.file,
             tag=args.tag,
+            authority=args.authority,
+            namespace=args.namespace,
+            ttl_hours=args.ttl_hours,
             source=args.source or "",
             ref=args.ref or "",
+            principal=args.principal,
+            signature_file=args.signature,
+            allowed_signers=args.allowed_signers,
         )
         if args.json:
             print(json.dumps(rec, indent=2, ensure_ascii=False))
         else:
-            print(f"[{rec['tag'].upper()}] {rec['id']}: {rec['message']}")
+            badge = "UNTRUSTED-PEER" if rec["authority"] == "agent" else (rec.get("signature") or {}).get("status", "human")
+            print(f"[{rec['tag'].upper()}:{badge}] [{rec['namespace']}] {rec['id']}: {rec['message']}")
         return 0
     if act == "list":
         if args.json:
-            print(json.dumps(list_notices(args.file, limit=args.limit, tag=args.tag), indent=2, ensure_ascii=False))
+            print(
+                json.dumps(
+                    list_notices(
+                        args.file,
+                        limit=args.limit,
+                        tag=args.tag,
+                        namespace=args.namespace,
+                        include_external=args.include_external,
+                        include_expired=args.include_expired,
+                    ),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
         else:
-            md = format_notices_markdown(args.file, limit=args.limit, tag=args.tag)
+            md = format_notices_markdown(
+                args.file,
+                limit=args.limit,
+                tag=args.tag,
+                namespace=args.namespace,
+                include_external=args.include_external,
+            )
             if md:
                 sys.stdout.write(md)
             else:
-                print(f"No notices found in {args.file}.")
+                print(f"No active notices found in {args.file}.")
         return 0
     raise ValueError(f"Unknown notice command: {act}")
+
+
+def _cmd_metrics(args: argparse.Namespace) -> int:
+    report = collect_session_metrics(SourceRoots(), hours=args.hours)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        sys.stdout.write(format_metrics_markdown(report))
+    return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -487,9 +542,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--oracle-exit", type=int, default=0, help="Deterministic oracle exit code (0 = pass).")
     p_cr.add_argument("--oracle-stderr", default="", help="Optional oracle stderr snippet for stuck-error detection.")
     p_cr.add_argument("--irreversible", action="store_true", help="Flag an irreversible action requiring human GO.")
+    p_cr.add_argument("--contract", default=None, help="Optional path to any spec/contract file to SHA-256 pin (Markdown, OpenSpec, Spec Kit, Lean, Inspect).")
     p_cr.add_argument("--note", default="")
     p_cr.add_argument("--json", action="store_true")
     p_cr.set_defaults(func=_cmd_cycle)
+
+    p_ca = cy_sub.add_parser("ack", help="Explicitly acknowledge a sticky EXCEPTION to resume cycles.")
+    p_ca.add_argument("--actor", required=True, help="Human actor / principal clearing the exception.")
+    p_ca.add_argument("--reason", required=True, help="Why the exception was resolved or approved.")
+    p_ca.add_argument("--signature", default=None, help="Optional SSH detached signature (.sig) verified when ASKIT_ALLOWED_SIGNERS is set.")
+    p_ca.add_argument("--allowed-signers", default=None, help="Optional allowed_signers file (overrides ASKIT_ALLOWED_SIGNERS).")
+    p_ca.add_argument("--json", action="store_true")
+    p_ca.set_defaults(func=_cmd_cycle)
 
     p_cs = cy_sub.add_parser("status", help="Show recent cycle history and current convergence state.")
     p_cs.add_argument("--json", action="store_true")
@@ -500,24 +564,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_no = sub.add_parser(
         "notice",
-        help="L2: shared cross-session decisions & release notices feed (eliminates manual copy-paste).",
+        help="L2: scoped, TTL-bounded cross-session notices with non-expanding authority.",
     )
     p_no.add_argument("--file", default=DEFAULT_NOTICES_PATH, help=f"Shared notices JSON path (default: {DEFAULT_NOTICES_PATH}).")
     no_sub = p_no.add_subparsers(dest="notice_cmd", required=True)
 
-    p_np = no_sub.add_parser("post", help="Post a deduplicated cross-session release/decision notice.")
+    p_np = no_sub.add_parser("post", help="Post a scoped, deduplicated cross-session notice.")
     p_np.add_argument("message", help="Concise notice text (secrets are automatically redacted).")
-    p_np.add_argument("--tag", choices=NOTICE_TAGS, default="decision")
+    p_np.add_argument("--tag", choices=NOTICE_TAGS, default="observation")
+    p_np.add_argument("--authority", choices=AUTHORITIES, default="agent", help="agent (observation/release only) or human (policy/decision allowed).")
+    p_np.add_argument("--namespace", default=DEFAULT_NAMESPACE, help=f"Scope namespace (default: {DEFAULT_NAMESPACE}).")
+    p_np.add_argument("--ttl-hours", type=float, default=DEFAULT_TTL_HOURS, help=f"Auto-expiry TTL in hours (default: {DEFAULT_TTL_HOURS:g}; finite required for agents).")
     p_np.add_argument("--source", default="", help="Origin repo/session label.")
     p_np.add_argument("--ref", default="", help="Optional commit/release URL or file path.")
+    p_np.add_argument("--principal", default=None, help="Human signer identity in allowed_signers (team signing mode).")
+    p_np.add_argument("--signature", default=None, help="Optional SSH detached signature (.sig) for team signing mode.")
+    p_np.add_argument("--allowed-signers", default=None, help="Optional allowed_signers file (overrides ASKIT_ALLOWED_SIGNERS).")
     p_np.add_argument("--json", action="store_true")
     p_np.set_defaults(func=_cmd_notice)
 
-    p_nl = no_sub.add_parser("list", help="List recent cross-session notices.")
+    p_nl = no_sub.add_parser("list", help="List active (non-expired) cross-session notices.")
     p_nl.add_argument("--limit", type=int, default=10)
     p_nl.add_argument("--tag", choices=NOTICE_TAGS, default=None)
+    p_nl.add_argument("--namespace", default=None, help="Filter to a specific namespace.")
+    p_nl.add_argument("--include-external", action="store_true", help="Include observation/release notices from other namespaces (never policy/decision).")
+    p_nl.add_argument("--include-expired", action="store_true", help="Include TTL-expired notices.")
     p_nl.add_argument("--json", action="store_true")
     p_nl.set_defaults(func=_cmd_notice)
+
+    p_mt = sub.add_parser(
+        "metrics",
+        help="L2: measure human-turn cadence and micromanagement KPIs across local sessions.",
+    )
+    p_mt.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24).")
+    p_mt.add_argument("--json", action="store_true")
+    p_mt.set_defaults(func=_cmd_metrics)
 
     p_cv = sub.add_parser(
         "convert",

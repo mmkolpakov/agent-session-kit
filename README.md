@@ -108,14 +108,19 @@ agent-session-kit ledger --file .ai/ledger.json add "Approach X broke ABI" --ref
 agent-session-kit ledger --file .ai/ledger.json index
 agent-session-kit ledger --file .ai/ledger.json index --scope world_grounding
 
-# Track autonomous loop convergence & oscillation (Management-by-Exception, no artificial fixed cycle caps)
-agent-session-kit cycle --file .ai/cycle.json record --artifact docs/draft.md --defects d1,d2 --oracle-exit 0
+# Track autonomous loop convergence, contract integrity, and sticky EXCEPTIONs (Management-by-Exception)
+agent-session-kit cycle --file .ai/cycle.json record --artifact docs/draft.md --contract docs/spec.md --defects d1,d2 --oracle-exit 0
+agent-session-kit cycle --file .ai/cycle.json ack --actor maksim --reason "Approved contract delta"
 agent-session-kit cycle --file .ai/cycle.json status
 
-# Broadcast cross-session releases/decisions (eliminates manual copy-paste across parallel chats)
-agent-session-kit notice post "Released bifrost-agent-kit v1.5.0 with stateful thread_id caching" --tag release --source bifrost-agent-kit
-agent-session-kit notice list --limit 5
+# Broadcast scoped, TTL-bounded cross-session notices (anti-contagion; optional SSH signing via ASKIT_ALLOWED_SIGNERS)
+agent-session-kit notice post "Released bifrost-agent-kit v1.6.0 with runtime fallback_models" --tag release --namespace local/ai-kits --source bifrost-agent-kit
+agent-session-kit notice post "Freeze VM migration until dedicated mini-PC" --tag policy --authority human --namespace local/home-infra
+agent-session-kit notice list --namespace local/home-infra --include-external --limit 5
 agent-session-kit handoff antigravity latest --turns 12 --notices --out .ai/handoff/current.md
+
+# Measure human-turn cadence / micromanagement KPIs across local sessions
+agent-session-kit metrics --hours 24
 ```
 
 > **Blind to Author ≠ Blind to World:** `--view blind` strips author rationale and transcript turns while requiring external world grounding (`--grounding` or `ACTIVE` `--scope world_grounding` facts). Entries with `--source synthetic_audience` are hard-capped at `OBSERVED`, blocked from writing to `--scope world_grounding`, and tagged `[SYNTHETIC · NOT EVIDENCE]` until promoted with evidence by `--source oracle` or `--source human`.

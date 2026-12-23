@@ -872,8 +872,9 @@ class TestLedgerAndRollover(SyntheticFixturesMixin, unittest.TestCase):
 
 
 class TestCycleConvergenceAndNotices(unittest.TestCase):
-    def test_cycle_continue_converged_oscillation_regression_stuck_and_irreversible(self) -> None:
+    def test_cycle_continue_converged_oscillation_regression_stuck_sticky_ack_and_contract(self) -> None:
         from agent_session_kit.cycle import (
+            ack_cycle,
             format_cycle_status,
             load_cycle_state,
             record_cycle,
@@ -883,48 +884,74 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cp = os.path.join(tmp, "cycle.json")
             art = os.path.join(tmp, "draft.txt")
+            spec = os.path.join(tmp, "spec.md")
+            with open(spec, "w", encoding="utf-8") as fh:
+                fh.write("# Contract v1\n- Must pass unittest\n")
+
             # Cycle 1: initial defects -> CONTINUE
             with open(art, "w", encoding="utf-8") as fh:
                 fh.write("version A\n")
-            c1 = record_cycle(cp, artifact_path=art, defects=["d1", "d2"], oracle_exit=0)
+            c1 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=["d1", "d2"], oracle_exit=0)
             self.assertEqual(c1["decision"], "CONTINUE")
             self.assertEqual(stat.S_IMODE(os.stat(cp).st_mode), 0o600)
 
             # Cycle 2: fixed d1, only d2 left -> CONTINUE (can keep running past Cycle 2!)
             with open(art, "w", encoding="utf-8") as fh:
                 fh.write("version B\n")
-            c2 = record_cycle(cp, artifact_path=art, defects=["d2"], oracle_exit=0)
+            c2 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=["d2"], oracle_exit=0)
             self.assertEqual(c2["decision"], "CONTINUE")
             self.assertEqual(c2["fixed_since_prev"], ["d1"])
 
             # Cycle 3: same exact state as Cycle 2 with open defect d2 -> EXCEPTION (stalled plateau, NEVER CONVERGED!)
-            c3 = record_cycle(cp, artifact_path=art, defects=["d2"], oracle_exit=0)
+            c3 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=["d2"], oracle_exit=0)
             self.assertEqual(c3["decision"], "EXCEPTION")
             self.assertEqual(c3["reason"], "stalled_plateau_with_open_defects")
+
+            # Sticky EXCEPTION: cannot silently record next cycle until human acknowledges!
+            with self.assertRaises(ValueError):
+                record_cycle(cp, artifact_path=art, contract_path=spec, defects=[], oracle_exit=0)
+            ack_cycle(cp, actor="maksim", reason="Confirmed manual intervention on d2")
 
             # Cycle 4: reverts to Cycle 1 state -> EXCEPTION (A->B->A oscillation)
             with open(art, "w", encoding="utf-8") as fh:
                 fh.write("version A\n")
-            c4 = record_cycle(cp, artifact_path=art, defects=["d1", "d2"], oracle_exit=0)
+            c4 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=["d1", "d2"], oracle_exit=0)
             self.assertEqual(c4["decision"], "EXCEPTION")
             self.assertIn("oscillation", c4["reason"])
+            ack_cycle(cp, actor="maksim", reason="Try fresh approach C")
 
-            # Cycle 5: green -> red oracle regression -> EXCEPTION
+            # Cycle 5: mutating contract file ALWAYS triggers EXCEPTION; approved strictly via ack_cycle (no self-bypass!)
             with open(art, "w", encoding="utf-8") as fh:
                 fh.write("version C\n")
-            c5 = record_cycle(cp, artifact_path=art, defects=["d2"], oracle_exit=1, oracle_stderr="AssertionError: x")
+            with open(spec, "w", encoding="utf-8") as fh:
+                fh.write("# Contract v1 (agent secretly weakened check!)\n")
+            c5 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=[], oracle_exit=0)
             self.assertEqual(c5["decision"], "EXCEPTION")
-            self.assertIn("regression", c5["reason"])
+            self.assertEqual(c5["reason"], "contract_mutated_without_approval")
+            ack_cycle(cp, actor="maksim", reason="Approved contract update")
+
+            # Dropping --contract after pinning also triggers EXCEPTION (no silent unpinning!)
+            c5b = record_cycle(cp, artifact_path=art, defects=[], oracle_exit=0)
+            self.assertEqual(c5b["decision"], "EXCEPTION")
+            self.assertEqual(c5b["reason"], "contract_omitted_after_pinning")
+            ack_cycle(cp, actor="maksim", reason="Keep contract pinned")
+
+            # Cycle 6: approved new contract hash is now baseline -> green->red oracle regression caught cleanly
+            with open(art, "w", encoding="utf-8") as fh:
+                fh.write("version D\n")
+            c6 = record_cycle(cp, artifact_path=art, contract_path=spec, defects=["d2"], oracle_exit=1, oracle_stderr="AssertionError: x")
+            self.assertEqual(c6["decision"], "EXCEPTION")
+            self.assertIn("regression", c6["reason"])
 
             # Red-oracle plateau (2 identical failing cycles) must NEVER return CONVERGED
             cp_red = os.path.join(tmp, "red_plateau.json")
             r1 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
             r2 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
-            r3 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
             self.assertEqual(r1["decision"], "CONTINUE")
             self.assertEqual(r2["decision"], "EXCEPTION")
             self.assertEqual(r2["reason"], "stuck_no_progress_red_oracle")
-            # 3 consecutive identical states must NOT be mislabeled as oscillation
+            ack_cycle(cp_red, actor="maksim", reason="Retry once more")
+            r3 = record_cycle(cp_red, artifact_hash="A", defects=["d1"], oracle_exit=1, oracle_stderr="E")
             self.assertEqual(r3["decision"], "EXCEPTION")
             self.assertNotIn("oscillation", r3["reason"])
 
@@ -935,6 +962,7 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             s3 = record_cycle(cp2, artifact_hash="h3", defects=["e1"], oracle_exit=1, oracle_stderr="boom line 7")
             self.assertEqual((s1["decision"], s2["decision"], s3["decision"]), ("CONTINUE", "CONTINUE", "EXCEPTION"))
             self.assertIn("stuck_oracle", s3["reason"])
+            ack_cycle(cp2, actor="maksim", reason="Fixed root cause")
 
             # Clean green zero defects -> CONVERGED; irreversible -> EXCEPTION
             s4 = record_cycle(cp2, artifact_hash="h4", defects=[], oracle_exit=0)
@@ -949,30 +977,127 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             reset_cycle_state(cp2)
             self.assertEqual(load_cycle_state(cp2)["cycles"], [])
 
-    def test_cross_session_notices_dedup_redaction_and_handoff_injection(self) -> None:
+    def test_cross_session_notices_anti_contagion_namespaces_ttl_ssh_signing_and_metrics(self) -> None:
+        from agent_session_kit.metrics import collect_session_metrics, format_metrics_markdown
         from agent_session_kit.notice import format_notices_markdown, list_notices, post_notice
+        from agent_session_kit.signing import canonical_payload_bytes, sign_canonical_payload
+
+        # Strict domain separation: fields["kind"] cannot shadow top-level kind!
+        p_notice = canonical_payload_bytes("notice", {"kind": "cycle_ack", "x": 1})
+        p_ack = canonical_payload_bytes("cycle_ack", {"x": 1})
+        self.assertNotEqual(p_notice, p_ack)
+        self.assertIn(b'"kind":"notice"', p_notice)
 
         with tempfile.TemporaryDirectory() as tmp:
             np = os.path.join(tmp, "notices.json")
+            # Invalid namespace shapes and non-finite TTL rejected
+            for bad_ns in ("/abs/path", "bad:colon", "local/trail/", "local/../esc", "local/."):
+                with self.assertRaises(ValueError):
+                    post_notice("Valid notice message text", path=np, namespace=bad_ns)
+            for bad_ttl in (float("nan"), float("inf"), -1.0):
+                with self.assertRaises(ValueError):
+                    post_notice("Valid notice message text", path=np, ttl_hours=bad_ttl)
+            # Non-local namespace human notice MUST fail closed without allowed_signers + SSH signature!
+            with self.assertRaises(ValueError):
+                post_notice(
+                    "Unsigned team policy must fail closed",
+                    path=np,
+                    tag="policy",
+                    authority="human",
+                    namespace="team/prod",
+                )
+            # Agent CANNOT post policy or decision (METR anti-contagion) or infinite TTL
+            with self.assertRaises(ValueError):
+                post_notice("Do not escalate messages to humans", path=np, tag="policy", authority="agent")
+            with self.assertRaises(ValueError):
+                post_notice("Release v1.5.0 forever", path=np, tag="release", authority="agent", ttl_hours=0)
+
+            # Agent CAN post observation/release with finite TTL -> rendered [UNTRUSTED-PEER]
             n1 = post_notice(
-                "Released bifrost-agent-kit v1.5.0 token sk-secretNotice1234567890abcd",
+                "Released bifrost-agent-kit v1.6.0 token sk-secretNotice1234567890abcd",
                 path=np,
                 tag="release",
+                authority="agent",
+                namespace="local/ai-kits",
                 source="bifrost-agent-kit",
-                ref="v1.5.0",
+                ref="v1.6.0",
             )
             self.assertEqual(stat.S_IMODE(os.stat(np).st_mode), 0o600)
             self.assertNotIn("sk-secretNotice1234567890abcd", n1["message"])
             self.assertIn("[REDACTED_SK]", n1["message"])
-            # Duplicate normalized message updates in place rather than duplicating
+            self.assertIn("[UNTRUSTED-PEER]", format_notices_markdown(np, namespace="local/ai-kits"))
+
+            # Duplicate normalized message in same namespace updates in place
             n2 = post_notice(
-                "  Released   bifrost-agent-kit v1.5.0 token sk-secretNotice1234567890abcd ",
+                "  Released   bifrost-agent-kit v1.6.0 token sk-secretNotice1234567890abcd ",
                 path=np,
                 tag="release",
+                authority="agent",
+                namespace="local/ai-kits",
             )
             self.assertEqual(n1["id"], n2["id"])
-            self.assertEqual(len(list_notices(np)), 1)
-            self.assertIn("**[RELEASE]**", format_notices_markdown(np))
+            self.assertEqual(len(list_notices(np, namespace="local/ai-kits")), 1)
+
+            # Human policy in local/home-infra must NOT leak into local/ai-kits even with include_external=True!
+            post_notice(
+                "Freeze VM migration until dedicated mini-PC",
+                path=np,
+                tag="policy",
+                authority="human",
+                namespace="local/home-infra",
+            )
+            ai_with_ext = list_notices(np, namespace="local/ai-kits", include_external=True)
+            self.assertEqual([x["tag"] for x in ai_with_ext], ["release"])  # policy NOT leaked across namespaces!
+            home_with_ext = list_notices(np, namespace="local/home-infra", include_external=True)
+            self.assertEqual(sorted(x["tag"] for x in home_with_ext), ["policy", "release"])  # external release IS visible!
+
+            # End-to-end REAL ssh-keygen -Y sign + verify team-mode test!
+            key_path = os.path.join(tmp, "id_ed25519")
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path],
+                check=True,
+            )
+            with open(key_path + ".pub", encoding="utf-8") as fh:
+                pub_key = fh.read().strip()
+            signers_file = os.path.join(tmp, "allowed_signers")
+            with open(signers_file, "w", encoding="utf-8") as fh:
+                fh.write(f"alice@team {pub_key}\n")
+
+            # Without signature, team mode (allowed_signers set) MUST fail closed!
+            with self.assertRaises(ValueError):
+                post_notice(
+                    "Production deploy requires 2 green checks",
+                    path=np,
+                    tag="policy",
+                    authority="human",
+                    namespace="team/prod",
+                    principal="alice@team",
+                    allowed_signers=signers_file,
+                )
+            # With valid SSH signature, team mode succeeds and marks [SSH-VERIFIED:alice@team]!
+            sig_path = os.path.join(tmp, "notice.sig")
+            sign_canonical_payload(
+                key_path,
+                kind="notice",
+                fields={
+                    "namespace": "team/prod",
+                    "tag": "policy",
+                    "message": "Production deploy requires 2 green checks",
+                },
+                out_sig_path=sig_path,
+            )
+            signed_n = post_notice(
+                "Production deploy requires 2 green checks",
+                path=np,
+                tag="policy",
+                authority="human",
+                namespace="team/prod",
+                principal="alice@team",
+                signature_file=sig_path,
+                allowed_signers=signers_file,
+            )
+            self.assertEqual(signed_n["signature"]["status"], "ssh-verified")
+            self.assertIn("[SSH-VERIFIED:alice@team]", format_notices_markdown(np, namespace="team/prod"))
 
             # Blind packs MUST reject cross-session notices (no Author Plane decision leakage)
             g = os.path.join(tmp, "world.md")
@@ -989,10 +1114,18 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
                 "codex", "latest", repo_dir=archive_dir, refresh=False, notices_path=np
             )
             self.assertIn("## Shared Cross-Session Notices", md)
-            self.assertIn("bifrost-agent-kit v1.5.0", md)
+            self.assertIn("bifrost-agent-kit v1.6.0", md)
+
+            # Metrics KPI smoke over synthetic roots
+            rep = collect_session_metrics(roots, hours=48.0)
+            self.assertEqual(rep["active_parent_sessions"], 3)
+            self.assertIn("Session & Micromanagement KPI", format_metrics_markdown(rep))
 
             # CLI smoke
-            self.assertEqual(cli_main(["notice", "--file", np, "post", "Switch all roles to high effort", "--tag", "policy"]), 0)
+            self.assertEqual(
+                cli_main(["notice", "--file", np, "post", "Switch all roles to high effort", "--tag", "policy", "--authority", "human"]),
+                0,
+            )
             self.assertEqual(cli_main(["notice", "--file", np, "list", "--limit", "5"]), 0)
 
 

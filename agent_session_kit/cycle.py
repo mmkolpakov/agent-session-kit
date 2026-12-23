@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .redact import redact_text
+from .signing import verify_human_authority
 
 CYCLE_SCHEMA_VERSION = 1
 DEFAULT_CYCLE_PATH = os.path.expanduser(
@@ -121,7 +122,9 @@ def record_cycle(
     oracle_exit: int = 0,
     oracle_stderr: str = "",
     irreversible: bool = False,
+    contract_path: str | None = None,
     note: str = "",
+    extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record one iteration and deterministically compute CONTINUE | CONVERGED | EXCEPTION."""
     if artifact_path and artifact_hash:
@@ -132,6 +135,14 @@ def record_cycle(
         art_hash = redact_text(artifact_hash.strip())
     else:
         raise ValueError("Provide either --artifact <file> or --artifact-hash <sha>.")
+    if extensions is not None and not isinstance(extensions, dict):
+        raise ValueError("extensions must be a JSON object.")
+
+    c_path_str = ""
+    c_hash = ""
+    if contract_path:
+        c_hash = _file_sha256(contract_path)
+        c_path_str = os.path.basename(os.path.expanduser(contract_path))
 
     norm_defects = sorted({redact_text(d.strip()) for d in (defects or []) if d and d.strip()})
     def_hash = _sha256_bytes(json.dumps(norm_defects, ensure_ascii=False).encode("utf-8")) if norm_defects else "empty"
@@ -141,8 +152,23 @@ def record_cycle(
     with _cycle_lock(path):
         data = load_cycle_state(path)
         history: list[dict[str, Any]] = data["cycles"]
-        cycle_num = len(history) + 1
         prev = history[-1] if history else None
+        if prev is not None and prev.get("decision") == "EXCEPTION" and not prev.get("acknowledged"):
+            raise ValueError(
+                f"Cycle is halted on unacknowledged EXCEPTION at cycle {prev['cycle']} ({prev['reason']}); "
+                "run `askit cycle ack --actor <id> --reason <text>` before recording a new cycle."
+            )
+
+        # Format-agnostic contract integrity check (works for Markdown, OpenSpec, Spec Kit, Lean, Inspect AI).
+        # Contract mutations or omission ALWAYS trigger EXCEPTION; approval happens strictly via `ack_cycle`.
+        prev_contract_hash = next(
+            (str(c.get("contract_sha256")) for c in reversed(history) if c.get("contract_sha256")),
+            "",
+        )
+        contract_omitted = bool(prev_contract_hash and not c_hash)
+        contract_mutated = bool(c_hash and prev_contract_hash and c_hash != prev_contract_hash)
+
+        cycle_num = len(history) + 1
         prev_defects = set(prev.get("defects") or []) if prev else set()
         curr_defects = set(norm_defects)
 
@@ -175,6 +201,12 @@ def record_cycle(
         if irreversible:
             decision = "EXCEPTION"
             reason = "irreversible_action_requires_human_go"
+        elif contract_omitted:
+            decision = "EXCEPTION"
+            reason = "contract_omitted_after_pinning"
+        elif contract_mutated:
+            decision = "EXCEPTION"
+            reason = "contract_mutated_without_approval"
         elif prev_key != state_key and state_key in earlier_keys:
             decision = "EXCEPTION"
             reason = "oscillation_detected_A_to_B_to_A"
@@ -194,7 +226,7 @@ def record_cycle(
             decision = "EXCEPTION"
             reason = "stuck_no_progress_red_oracle" if oracle_exit != 0 else "stalled_plateau_with_open_defects"
 
-        entry = {
+        entry: dict[str, Any] = {
             "cycle": cycle_num,
             "timestamp_utc": _now_utc(),
             "decision": decision,
@@ -209,11 +241,65 @@ def record_cycle(
             "oracle_stderr_hash": err_hash,
             "irreversible": bool(irreversible),
         }
+        if c_hash:
+            entry["contract_path"] = c_path_str
+            entry["contract_sha256"] = c_hash
         if clean_note:
             entry["note"] = clean_note
+        if extensions is not None:
+            entry["extensions"] = extensions
         history.append(entry)
         _save_unlocked(path, data)
         return entry
+
+
+def ack_cycle(
+    path: str | Path,
+    *,
+    actor: str,
+    reason: str,
+    signature_file: str | None = None,
+    allowed_signers: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly acknowledge a sticky EXCEPTION (optionally SSH-signed in team mode)."""
+    clean_actor = redact_text(actor.strip())
+    clean_reason = redact_text(reason.strip())
+    if not clean_actor:
+        raise ValueError("ack_cycle requires non-empty --actor.")
+    if len(clean_reason) < 4:
+        raise ValueError("ack_cycle requires non-empty --reason (>=4 chars).")
+
+    with _cycle_lock(path):
+        data = load_cycle_state(path)
+        history: list[dict[str, Any]] = data["cycles"]
+        if not history:
+            raise ValueError("No cycles recorded; nothing to acknowledge.")
+        last = history[-1]
+        if last.get("decision") != "EXCEPTION":
+            raise ValueError(f"Latest cycle #{last['cycle']} is {last.get('decision')}, not EXCEPTION.")
+        if last.get("acknowledged"):
+            raise ValueError(f"Cycle #{last['cycle']} EXCEPTION is already acknowledged.")
+        sig_info = verify_human_authority(
+            kind="cycle_ack",
+            fields={
+                "cycle": last["cycle"],
+                "artifact_hash": last.get("artifact_hash", ""),
+                "contract_sha256": last.get("contract_sha256", ""),
+                "reason": clean_reason,
+            },
+            principal=clean_actor,
+            signature_file=signature_file,
+            allowed_signers=allowed_signers,
+        )
+        last["acknowledged"] = True
+        last["ack"] = {
+            "actor": clean_actor,
+            "reason": clean_reason,
+            "timestamp_utc": _now_utc(),
+            "signature": sig_info,
+        }
+        _save_unlocked(path, data)
+        return last
 
 
 def reset_cycle_state(path: str | Path) -> Path:
