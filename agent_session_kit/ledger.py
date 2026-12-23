@@ -31,6 +31,8 @@ TIERS = ("OBSERVED", "VERIFIED", "TESTED", "PROVEN")
 TIER_RANK = {"OBSERVED": 0, "VERIFIED": 1, "TESTED": 2, "PROVEN": 3}
 PINNED_RANK = 2  # PROVEN and TESTED stay pinned across bounded rollover views
 VALID_STATUSES = ("ACTIVE", "REFUTED", "INVALIDATED")
+SOURCES = ("oracle", "human", "synthetic_audience")
+SYNTHETIC_SOURCE = "synthetic_audience"
 
 _MIN_CLAIM_CHARS = 8
 _WS_RE = re.compile(r"\s+")
@@ -92,10 +94,41 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
     deps = raw.get("depends_on", [])
     if not isinstance(deps, list) or any(not isinstance(d, str) for d in deps):
         raise ValueError(f"Corrupt ledger entry {eid!r} (invalid depends_on) in {path}")
+    src_raw = raw.get("source")
+    if "source" in raw:
+        if not isinstance(src_raw, str) or not src_raw.strip():
+            raise ValueError(f"Corrupt ledger entry {eid!r} (invalid source {src_raw!r}) in {path}")
+        src = src_raw.strip().lower()
+    else:
+        if raw.get("promoted_from"):
+            raise ValueError(
+                f"Corrupt ledger entry {eid!r} (promoted_from set without explicit source) in {path}"
+            )
+        src = "oracle"
+    if src not in SOURCES:
+        raise ValueError(f"Corrupt ledger entry {eid!r} (invalid source {src_raw!r}) in {path}")
+    pf_raw = raw.get("promoted_from")
+    if pf_raw is not None:
+        if not isinstance(pf_raw, str) or pf_raw.strip().lower() not in SOURCES:
+            raise ValueError(f"Corrupt ledger entry {eid!r} (invalid promoted_from {pf_raw!r}) in {path}")
+        pf_norm = pf_raw.strip().lower()
+        if pf_norm == SYNTHETIC_SOURCE and src == SYNTHETIC_SOURCE:
+            raise ValueError(
+                f"Corrupt ledger entry {eid!r} (promoted_from={SYNTHETIC_SOURCE!r} with unpromoted source) in {path}"
+            )
+    if src == SYNTHETIC_SOURCE and TIER_RANK[tier] > TIER_RANK["OBSERVED"]:
+        raise ValueError(
+            f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot exceed OBSERVED tier (got {tier!r}) in {path}"
+        )
+    if src == SYNTHETIC_SOURCE and st == "REFUTED":
+        raise ValueError(
+            f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot hold REFUTED status in {path}"
+        )
     norm = dict(raw)
     norm["id"] = eid.strip()
     norm["status"] = st
     norm["tier"] = tier
+    norm["source"] = src
     norm["depends_on"] = [d.strip() for d in deps if d.strip()]
     return norm
 
@@ -191,6 +224,7 @@ def add_entry(
     reason: str = "",
     oracle_hash: str = "",
     entry_id: str | None = None,
+    source: str = "oracle",
 ) -> tuple[dict[str, Any], list[str]]:
     """Record a grounded fact or REFUTED negative-memory entry with lock, dedup, & cascade."""
     clean_claim = redact_text(_WS_RE.sub(" ", claim.strip()))
@@ -201,6 +235,18 @@ def add_entry(
     tier_u = tier.strip().upper()
     if tier_u not in TIER_RANK:
         raise ValueError(f"Invalid tier {tier!r}; expected one of {', '.join(TIERS)}")
+    src_l = source.strip().lower()
+    if src_l not in SOURCES:
+        raise ValueError(f"Invalid source {source!r}; expected one of {', '.join(SOURCES)}")
+    if src_l == SYNTHETIC_SOURCE and refuted:
+        raise ValueError(
+            f"source={SYNTHETIC_SOURCE!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
+        )
+    if src_l == SYNTHETIC_SOURCE and TIER_RANK[tier_u] > TIER_RANK["OBSERVED"]:
+        raise ValueError(
+            f"source={SYNTHETIC_SOURCE!r} is capped at OBSERVED tier (got {tier_u}); "
+            "verify with an oracle or human before promoting."
+        )
     clean_ev = redact_text(evidence.strip())
     clean_reason = redact_text(reason.strip())
     clean_hash = redact_text(oracle_hash.strip())
@@ -247,6 +293,20 @@ def add_entry(
         now = _now_utc()
         status = "REFUTED" if refuted else "ACTIVE"
         if existing is not None:
+            prev_src = str(existing.get("source") or "oracle")
+            if prev_src != SYNTHETIC_SOURCE and src_l == SYNTHETIC_SOURCE:
+                raise ValueError(
+                    f"Refusing to mutate {prev_src!r} ledger entry {existing['id']!r} from source={SYNTHETIC_SOURCE!r}."
+                )
+            if prev_src == SYNTHETIC_SOURCE and src_l != SYNTHETIC_SOURCE:
+                if not clean_ev and not refuted:
+                    raise ValueError(
+                        f"Promoting {SYNTHETIC_SOURCE!r} entry {existing['id']!r} to {src_l!r} requires non-empty --evidence."
+                    )
+                existing["promoted_from"] = SYNTHETIC_SOURCE
+                existing["source"] = src_l
+            else:
+                existing["source"] = src_l
             if not refuted and existing.get("status") == "ACTIVE":
                 if TIER_RANK[tier_u] > TIER_RANK.get(str(existing.get("tier") or "OBSERVED"), 0):
                     existing["tier"] = tier_u
@@ -276,6 +336,7 @@ def add_entry(
                 "id": eid,
                 "status": status,
                 "tier": tier_u,
+                "source": src_l,
                 "claim": clean_claim,
                 "evidence": clean_ev,
                 "depends_on": deps,
@@ -303,8 +364,16 @@ def refute_entry(
     reason: str,
     evidence: str = "",
     oracle_hash: str = "",
+    source: str = "oracle",
 ) -> tuple[dict[str, Any], list[str]]:
     """Mark an existing ledger entry REFUTED and cascade-invalidate dependents."""
+    src_l = source.strip().lower()
+    if src_l not in SOURCES:
+        raise ValueError(f"Invalid source {source!r}; expected one of {', '.join(SOURCES)}")
+    if src_l == SYNTHETIC_SOURCE:
+        raise ValueError(
+            f"source={SYNTHETIC_SOURCE!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
+        )
     clean_reason = redact_text(reason.strip())
     clean_ev = redact_text(evidence.strip())
     clean_hash = redact_text(oracle_hash.strip())
@@ -317,6 +386,9 @@ def refute_entry(
         target = next((e for e in entries if e.get("id") == entry_id), None)
         if target is None:
             raise KeyError(f"Ledger entry not found: {entry_id!r}")
+        if target.get("source") == SYNTHETIC_SOURCE:
+            target["promoted_from"] = SYNTHETIC_SOURCE
+            target["source"] = src_l
         target["status"] = "REFUTED"
         if clean_reason:
             target["reason"] = clean_reason
@@ -331,7 +403,7 @@ def refute_entry(
 
 
 def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
-    counts = {"proven": 0, "tested": 0, "verified": 0, "observed": 0, "refuted": 0, "invalidated": 0}
+    counts = {"proven": 0, "tested": 0, "verified": 0, "observed": 0, "synthetic": 0, "refuted": 0, "invalidated": 0}
     for e in data.get("entries") or []:
         st = str(e.get("status") or "ACTIVE").upper()
         if st == "REFUTED":
@@ -342,6 +414,8 @@ def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
             t = str(e.get("tier") or "OBSERVED").lower()
             if t in counts:
                 counts[t] += 1
+            if e.get("source") == SYNTHETIC_SOURCE:
+                counts["synthetic"] += 1
     return counts
 
 
@@ -351,9 +425,10 @@ def format_rollover_index(path: str | Path, *, max_facts: int = 12) -> str:
     data = load_ledger(p)
     counts = ledger_counts(data)
     name = str(data.get("name") or p.stem or "default")
+    syn_part = f" synthetic={counts['synthetic']}" if counts["synthetic"] else ""
     hdr = (
         f"[ledger:{name} proven={counts['proven']} tested={counts['tested']} "
-        f"verified={counts['verified']} observed={counts['observed']} "
+        f"verified={counts['verified']} observed={counts['observed']}{syn_part} "
         f"refuted={counts['refuted']} invalidated={counts['invalidated']} file={p}]"
     )
     entries: list[dict[str, Any]] = data.get("entries") or []
@@ -391,5 +466,6 @@ def format_rollover_index(path: str | Path, *, max_facts: int = 12) -> str:
         lines.append("\n### Recent Verified / Observed")
         for e in recent_other:
             ev = f" — `{e['evidence']}`" if e.get("evidence") else ""
-            lines.append(f"- `{e['id']}` [{e['tier']}] {e['claim']}{ev}")
+            syn = " [SYNTHETIC · NOT EVIDENCE]" if e.get("source") == SYNTHETIC_SOURCE else ""
+            lines.append(f"- `{e['id']}` [{e['tier']}]{syn} {e['claim']}{ev}")
     return "\n".join(lines).rstrip() + "\n"

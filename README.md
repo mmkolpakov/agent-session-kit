@@ -99,9 +99,12 @@ agent-session-kit handoff antigravity latest --turns 12 --ledger .ai/ledger.json
 
 # Record grounded facts and negative memory (REFUTED) across context resets
 agent-session-kit ledger --file .ai/ledger.json add "Unit suite passes 21/21 under -W error" --tier TESTED --evidence "python3 -W error -m unittest (exit 0)"
+agent-session-kit ledger --file .ai/ledger.json add "Slide 4 math mismatch spotted by blind persona" --tier OBSERVED --source synthetic_audience
 agent-session-kit ledger --file .ai/ledger.json add "Approach X broke ABI" --refuted --reason "Changed MetaSerializer.serialName" --oracle-hash "sha256:abc123"
 agent-session-kit ledger --file .ai/ledger.json index
 ```
+
+> Entries recorded with `--source synthetic_audience` are hard-capped at `OBSERVED` and tagged `[SYNTHETIC · NOT EVIDENCE]` in rollover views until verified and promoted by an `--source oracle` or `--source human` check.
 
 ### L3: Experimental JSONL conversion (`Antigravity / Codex / Claude -> Codex / Claude`)
 

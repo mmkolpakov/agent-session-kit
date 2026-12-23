@@ -23,6 +23,8 @@ from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
 from .ledger import (
     DEFAULT_LEDGER_PATH,
+    SOURCES,
+    SYNTHETIC_SOURCE,
     TIERS,
     add_entry,
     format_rollover_index,
@@ -179,12 +181,14 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
             reason=args.reason or "",
             oracle_hash=args.oracle_hash or "",
             entry_id=args.id,
+            source=args.source,
         )
         if args.json:
             print(json.dumps({"entry": entry, "invalidated": invalidated}, indent=2, ensure_ascii=False))
         else:
             tag = "REFUTED" if entry["status"] == "REFUTED" else entry["tier"]
-            print(f"[{tag}] {entry['id']}: {entry['claim']}")
+            syn = " [SYNTHETIC · NOT EVIDENCE]" if entry.get("source") == SYNTHETIC_SOURCE else ""
+            print(f"[{tag}]{syn} {entry['id']}: {entry['claim']}")
             if invalidated:
                 print(f"  Cascade-invalidated dependents: {', '.join(invalidated)}")
         return 0
@@ -195,6 +199,7 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
             reason=args.reason,
             evidence=args.evidence or "",
             oracle_hash=args.oracle_hash or "",
+            source=args.source,
         )
         if args.json:
             print(json.dumps({"entry": entry, "invalidated": invalidated}, indent=2, ensure_ascii=False))
@@ -343,6 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_la = led_sub.add_parser("add", help="Add or upgrade a grounded fact (or REFUTED negative-memory entry).")
     p_la.add_argument("claim", help="Short factual claim or rejected hypothesis.")
     p_la.add_argument("--tier", choices=TIERS, default="VERIFIED")
+    p_la.add_argument("--source", choices=SOURCES, default="oracle", help="Provenance: oracle, human, or synthetic_audience (capped at OBSERVED).")
     p_la.add_argument("--evidence", default="", help="Command output, exit code, SHA-256, or path:line.")
     p_la.add_argument("--depends-on", default="", help="Comma-separated parent entry IDs.")
     p_la.add_argument("--refuted", action="store_true", help="Record as REFUTED negative memory.")
@@ -357,6 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lr.add_argument("--reason", required=True, help="Counterexample or reason for refutation.")
     p_lr.add_argument("--evidence", default="")
     p_lr.add_argument("--oracle-hash", default="")
+    p_lr.add_argument("--source", choices=SOURCES, default="oracle", help="Provenance: oracle or human (synthetic_audience is rejected).")
     p_lr.add_argument("--json", action="store_true")
     p_lr.set_defaults(func=_cmd_ledger)
 

@@ -650,6 +650,104 @@ class TestLedgerAndRollover(SyntheticFixturesMixin, unittest.TestCase):
             self.assertIn("v_old", idx2)
             self.assertNotIn("v_new", idx2)
 
+            # 5) Synthetic provenance anti-laundering guard: capped at OBSERVED until oracle/human promotes it
+            with self.assertRaises(ValueError):
+                add_entry(
+                    lp2,
+                    claim="Project has frontpage virality potential on HN",
+                    tier="PROVEN",
+                    evidence="persona panel vote",
+                    source="synthetic_audience",
+                )
+            with self.assertRaises(ValueError):
+                add_entry(
+                    lp2,
+                    claim="Teachers will definitely adopt this module",
+                    tier="VERIFIED",
+                    source="synthetic_audience",
+                )
+            with self.assertRaises(ValueError):
+                add_entry(
+                    lp2,
+                    claim="Persona thinks 108 Mt energy formula is off by 1000x",
+                    refuted=True,
+                    reason="mental math guess",
+                    source="synthetic_audience",
+                )
+            syn_e, _ = add_entry(
+                lp2,
+                claim="Slide 4 says 8.48 / 2 = 4.25 instead of 4.24",
+                tier="OBSERVED",
+                evidence="blind persona panel",
+                source="synthetic_audience",
+                entry_id="syn_math",
+            )
+            self.assertEqual(syn_e["source"], "synthetic_audience")
+            idx_syn = format_rollover_index(lp2, max_facts=10)
+            self.assertIn("[SYNTHETIC · NOT EVIDENCE]", idx_syn)
+            self.assertIn("synthetic=1", idx_syn)
+            # Promoting synthetic_audience without evidence must fail (even to VERIFIED)
+            with self.assertRaises(ValueError):
+                add_entry(
+                    lp2,
+                    claim="Slide 4 says 8.48 / 2 = 4.25 instead of 4.24",
+                    tier="VERIFIED",
+                    evidence="",
+                    source="oracle",
+                    entry_id="syn_math",
+                )
+            # Synthetic_audience cannot refute an existing entry via refute_entry either
+            with self.assertRaises(ValueError):
+                refute_entry(lp2, entry_id="syn_math", reason="persona vote", source="synthetic_audience")
+            # Promoting via real oracle with evidence succeeds and records promoted_from
+            prom_e, _ = add_entry(
+                lp2,
+                claim="Slide 4 says 8.48 / 2 = 4.25 instead of 4.24",
+                tier="PROVEN",
+                evidence="python3 -c 'assert 8.48/2 == 4.24'",
+                source="oracle",
+                entry_id="syn_math",
+            )
+            self.assertEqual(prom_e["tier"], "PROVEN")
+            self.assertEqual(prom_e["source"], "oracle")
+            self.assertEqual(prom_e["promoted_from"], "synthetic_audience")
+            # Synthetic_audience must NOT mutate an existing oracle/human entry (no silent payload/evidence poisoning)
+            with self.assertRaises(ValueError):
+                add_entry(
+                    lp2,
+                    claim="Slide 4 says 8.48 / 2 = 4.25 instead of 4.24",
+                    tier="OBSERVED",
+                    evidence="hallucinated persona overwrite",
+                    source="synthetic_audience",
+                    entry_id="syn_math",
+                )
+            # Refuting an existing synthetic_audience entry via oracle promotes source away from synthetic_audience
+            add_entry(
+                lp2,
+                claim="Energy formula in slide 3 might be off by 1000x",
+                tier="OBSERVED",
+                source="synthetic_audience",
+                entry_id="syn_energy",
+            )
+            ref_syn, _ = refute_entry(lp2, entry_id="syn_energy", reason="python check: 108.22 Mt exact", source="oracle")
+            self.assertEqual(ref_syn["status"], "REFUTED")
+            self.assertEqual(ref_syn["source"], "oracle")
+            self.assertEqual(ref_syn["promoted_from"], "synthetic_audience")
+            # Direct JSON tampering across ACTIVE/INVALIDATED/REFUTED + null source + contradictory promoted_from
+            tamper_cases = [
+                {"id": "s1", "status": "ACTIVE", "tier": "PROVEN", "source": "synthetic_audience", "claim": "Fake proven", "depends_on": []},
+                {"id": "s2", "status": "INVALIDATED", "tier": "PROVEN", "source": "synthetic_audience", "claim": "Non-active proven", "depends_on": []},
+                {"id": "s3", "status": "REFUTED", "tier": "OBSERVED", "source": "synthetic_audience", "claim": "Synthetic refuted", "depends_on": []},
+                {"id": "s4", "status": "ACTIVE", "tier": "PROVEN", "source": None, "claim": "Null source", "depends_on": []},
+                {"id": "s5", "status": "ACTIVE", "tier": "PROVEN", "promoted_from": "synthetic_audience", "claim": "Missing source with promoted_from", "depends_on": []},
+            ]
+            for i, bad_entry in enumerate(tamper_cases):
+                tampered_syn = os.path.join(tmp, f"tampered_syn_{i}.json")
+                with open(tampered_syn, "w", encoding="utf-8") as fh:
+                    json.dump({"schema_version": 1, "entries": [bad_entry]}, fh)
+                with self.assertRaises(ValueError, msg=f"Should reject tamper case {bad_entry}"):
+                    load_ledger(tampered_syn)
+
 
 if __name__ == "__main__":
     unittest.main()

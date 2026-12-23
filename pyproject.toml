@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-kit"
-version = "1.2.0"
+version = "1.2.1"
 description = "Pack, restore, archive, hand off, and convert coding-agent sessions across Antigravity, Codex, and Claude Code."
 readme = "README.md"
 license = { text = "Apache-2.0" }
