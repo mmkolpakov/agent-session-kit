@@ -105,16 +105,24 @@ def _notices_lock(path: str | Path) -> Iterator[None]:
 def _validate_notice_record(raw: Any, idx: int, path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"Corrupt notice #{idx} in {path}")
+    has_explicit_auth = "authority" in raw and raw.get("authority") is not None and str(raw.get("authority")).strip() != ""
     auth = str(raw.get("authority") or "agent").strip().lower()
     if auth not in AUTHORITIES:
         raise ValueError(f"Corrupt notice #{idx} (invalid authority {auth!r}) in {path}")
     tag = str(raw.get("tag") or "observation").strip().lower()
     if tag not in NOTICE_TAGS:
         raise ValueError(f"Corrupt notice #{idx} (invalid tag {tag!r}) in {path}")
+    legacy_tag: str | None = None
     if auth == "agent" and tag not in AGENT_ALLOWED_TAGS:
-        raise ValueError(
-            f"Corrupt notice #{idx}: authority='agent' cannot hold tag={tag!r} in {path}"
-        )
+        if not has_explicit_auth:
+            # Backward-compatible migration for v1.4.0 records written before `authority` existed:
+            # NEVER elevate unauthenticated legacy records to `human`; demote to untrusted observation.
+            legacy_tag = tag
+            tag = "observation"
+        else:
+            raise ValueError(
+                f"Corrupt notice #{idx}: authority='agent' cannot hold tag={tag!r} in {path}"
+            )
     ns = _validate_namespace(str(raw.get("namespace") or DEFAULT_NAMESPACE))
     if auth == "human" and not ns.startswith("local/"):
         sig = raw.get("signature")
@@ -126,6 +134,8 @@ def _validate_notice_record(raw: Any, idx: int, path: Path) -> dict[str, Any]:
     norm["authority"] = auth
     norm["tag"] = tag
     norm["namespace"] = ns
+    if legacy_tag is not None:
+        norm["legacy_tag"] = legacy_tag
     return norm
 
 

@@ -1128,6 +1128,51 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             )
             self.assertEqual(cli_main(["notice", "--file", np, "list", "--limit", "5"]), 0)
 
+            # Backward-compatibility: v1.4.0 notice without `authority` demotes `decision` -> untrusted `observation`
+            # (never elevates to `human`), while explicit tampered `authority="agent"` + `tag="policy"` still fails closed!
+            legacy_np = os.path.join(tmp, "legacy_v14.json")
+            with open(legacy_np, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "notices": [
+                            {
+                                "id": "n_legacy1",
+                                "tag": "decision",
+                                "message": "Legacy v1.4.0 decision notice from another session",
+                                "created_utc": "2026-12-23T12:00:00Z",
+                                "updated_utc": "2026-12-23T12:00:00Z",
+                            }
+                        ],
+                    },
+                    fh,
+                )
+            migrated = list_notices(legacy_np)
+            self.assertEqual(len(migrated), 1)
+            self.assertEqual(migrated[0]["authority"], "agent")
+            self.assertEqual(migrated[0]["tag"], "observation")
+            self.assertEqual(migrated[0]["legacy_tag"], "decision")
+            self.assertIn("[UNTRUSTED-PEER]", format_notices_markdown(legacy_np))
+
+            tampered_np = os.path.join(tmp, "tampered_agent_policy.json")
+            with open(tampered_np, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "notices": [
+                            {
+                                "id": "n_bad1",
+                                "authority": "agent",
+                                "tag": "policy",
+                                "message": "Tampered explicit agent policy must fail closed",
+                            }
+                        ],
+                    },
+                    fh,
+                )
+            with self.assertRaises(ValueError):
+                list_notices(tampered_np)
+
 
 if __name__ == "__main__":
     unittest.main()
