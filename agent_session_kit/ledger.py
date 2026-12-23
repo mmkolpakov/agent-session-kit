@@ -1,0 +1,395 @@
+"""Lossless Verified + Refuted Fact Ledger for cross-session rollover.
+
+Inspired by 2akouwu/reverify's ledger discipline: store ONLY grounded facts
+(tiered PROVEN > TESTED > VERIFIED > OBSERVED) and negative memory (REFUTED),
+with transitive `depends_on` invalidation, file-locked atomic updates, and a
+compact lazy rollover index. Unverified prose stays in transcripts, never in
+the ledger.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Iterator
+
+from .redact import redact_text
+
+LEDGER_SCHEMA_VERSION = 1
+DEFAULT_LEDGER_PATH = os.path.expanduser(
+    os.environ.get("ASKIT_LEDGER_PATH", ".ai/ledger.json")
+)
+
+TIERS = ("OBSERVED", "VERIFIED", "TESTED", "PROVEN")
+TIER_RANK = {"OBSERVED": 0, "VERIFIED": 1, "TESTED": 2, "PROVEN": 3}
+PINNED_RANK = 2  # PROVEN and TESTED stay pinned across bounded rollover views
+VALID_STATUSES = ("ACTIVE", "REFUTED", "INVALIDATED")
+
+_MIN_CLAIM_CHARS = 8
+_WS_RE = re.compile(r"\s+")
+
+
+def _now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_claim(text: str) -> str:
+    return _WS_RE.sub(" ", text.strip()).lower()
+
+
+def _entry_id(claim: str) -> str:
+    return "f_" + hashlib.sha256(_normalize_claim(claim).encode("utf-8")).hexdigest()[:10]
+
+
+def _default_payload(name: str = "default") -> dict[str, Any]:
+    return {
+        "schema_version": LEDGER_SCHEMA_VERSION,
+        "name": name,
+        "updated_utc": _now_utc(),
+        "entries": [],
+    }
+
+
+@contextlib.contextmanager
+def _ledger_lock(path: str | Path) -> Iterator[None]:
+    """Serialize read-modify-write mutations across concurrent sessions via flock."""
+    p = Path(os.path.expanduser(str(path))).resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"Corrupt ledger entry #{idx} (expected object) in {path}")
+    eid = raw.get("id")
+    claim = raw.get("claim")
+    if not isinstance(eid, str) or not eid.strip():
+        raise ValueError(f"Corrupt ledger entry #{idx} (missing string id) in {path}")
+    if not isinstance(claim, str) or not claim.strip():
+        raise ValueError(f"Corrupt ledger entry #{idx} (missing string claim) in {path}")
+    st = str(raw.get("status", "")).strip().upper()
+    if st not in VALID_STATUSES:
+        raise ValueError(f"Corrupt ledger entry {eid!r} (invalid status {raw.get('status')!r}) in {path}")
+    tier = str(raw.get("tier", "")).strip().upper()
+    if tier not in TIER_RANK:
+        raise ValueError(f"Corrupt ledger entry {eid!r} (invalid tier {raw.get('tier')!r}) in {path}")
+    deps = raw.get("depends_on", [])
+    if not isinstance(deps, list) or any(not isinstance(d, str) for d in deps):
+        raise ValueError(f"Corrupt ledger entry {eid!r} (invalid depends_on) in {path}")
+    norm = dict(raw)
+    norm["id"] = eid.strip()
+    norm["status"] = st
+    norm["tier"] = tier
+    norm["depends_on"] = [d.strip() for d in deps if d.strip()]
+    return norm
+
+
+def load_ledger(path: str | Path) -> dict[str, Any]:
+    p = Path(os.path.expanduser(str(path)))
+    if not p.is_file():
+        return _default_payload(p.stem or "default")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt ledger JSON (expected object): {p}")
+    sv = data.get("schema_version", 1)
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv < 1 or sv > LEDGER_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported ledger schema_version={sv!r} (max supported: {LEDGER_SCHEMA_VERSION}): {p}"
+        )
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, list):
+        raise ValueError(f"Corrupt ledger entries list: {p}")
+    data["entries"] = [_validate_entry(e, i, p) for i, e in enumerate(raw_entries)]
+    return data
+
+
+def _save_ledger_unlocked(path: str | Path, data: dict[str, Any]) -> Path:
+    p = Path(os.path.expanduser(str(path))).resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data["schema_version"] = LEDGER_SCHEMA_VERSION
+    data["updated_utc"] = _now_utc()
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".ledger.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return p
+
+
+def save_ledger(path: str | Path, data: dict[str, Any]) -> Path:
+    with _ledger_lock(path):
+        return _save_ledger_unlocked(path, data)
+
+
+def _cascade_invalidate(entries: list[dict[str, Any]], root_id: str) -> list[str]:
+    """Transitively mark ACTIVE entries whose `depends_on` references `root_id` as INVALIDATED."""
+    invalidated: list[str] = []
+    frontier = {root_id}
+    while frontier:
+        next_frontier: set[str] = set()
+        for e in entries:
+            if e.get("status") != "ACTIVE":
+                continue
+            deps = set(e.get("depends_on") or [])
+            if deps & frontier:
+                e["status"] = "INVALIDATED"
+                e["invalidated_by"] = root_id
+                e["updated_utc"] = _now_utc()
+                eid = str(e.get("id") or "")
+                if eid:
+                    invalidated.append(eid)
+                    next_frontier.add(eid)
+        frontier = next_frontier
+    return invalidated
+
+
+def _check_dependencies(entries: list[dict[str, Any]], deps: list[str]) -> tuple[list[str], list[str]]:
+    by_id = {str(e.get("id") or ""): e for e in entries}
+    missing: list[str] = []
+    bad: list[str] = []
+    for d in deps:
+        parent = by_id.get(d)
+        if parent is None:
+            missing.append(d)
+        elif parent.get("status") in ("REFUTED", "INVALIDATED"):
+            bad.append(f"{d}({parent['status']})")
+    return missing, bad
+
+
+def add_entry(
+    path: str | Path,
+    *,
+    claim: str,
+    tier: str = "VERIFIED",
+    evidence: str = "",
+    depends_on: list[str] | None = None,
+    refuted: bool = False,
+    reason: str = "",
+    oracle_hash: str = "",
+    entry_id: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Record a grounded fact or REFUTED negative-memory entry with lock, dedup, & cascade."""
+    clean_claim = redact_text(_WS_RE.sub(" ", claim.strip()))
+    if len(clean_claim) < _MIN_CLAIM_CHARS:
+        raise ValueError(
+            f"Claim too short/trivial (<{_MIN_CLAIM_CHARS} chars); refusing to pad ledger: {clean_claim!r}"
+        )
+    tier_u = tier.strip().upper()
+    if tier_u not in TIER_RANK:
+        raise ValueError(f"Invalid tier {tier!r}; expected one of {', '.join(TIERS)}")
+    clean_ev = redact_text(evidence.strip())
+    clean_reason = redact_text(reason.strip())
+    clean_hash = redact_text(oracle_hash.strip())
+    if tier_u in ("PROVEN", "TESTED") and not clean_ev and not refuted:
+        raise ValueError(f"Tier {tier_u} requires non-empty --evidence (command/path:line/hash).")
+    if refuted and not (clean_reason or clean_ev):
+        raise ValueError("REFUTED entry requires non-empty --reason or --evidence.")
+
+    deps = [d.strip() for d in (depends_on or []) if d and d.strip()]
+    norm = _normalize_claim(clean_claim)
+    req_id = entry_id.strip() if entry_id and entry_id.strip() else None
+
+    with _ledger_lock(path):
+        data = load_ledger(path)
+        entries: list[dict[str, Any]] = data["entries"]
+
+        # Precedence: check both explicit entry_id and normalized claim independently.
+        by_id_match = next((e for e in entries if req_id and e.get("id") == req_id), None)
+        by_claim_match = next((e for e in entries if _normalize_claim(str(e.get("claim") or "")) == norm), None)
+
+        if by_id_match is not None and _normalize_claim(str(by_id_match.get("claim") or "")) != norm:
+            raise ValueError(
+                f"Entry id {req_id!r} already exists with a different claim; refusing silent claim overwrite."
+            )
+        if not refuted and by_claim_match is not None and by_claim_match.get("status") == "REFUTED":
+            raise ValueError(
+                f"Refusing to silently reactivate REFUTED claim {by_claim_match['id']!r}; negative memory is sticky."
+            )
+        existing = by_id_match if by_id_match is not None else by_claim_match
+
+        merged_deps = list(dict.fromkeys((list(existing.get("depends_on") or []) if existing else []) + deps))
+        missing_deps, bad_deps = _check_dependencies(entries, merged_deps)
+        if missing_deps:
+            raise ValueError(f"Unknown depends_on parent IDs not found in ledger: {', '.join(missing_deps)}")
+        if not refuted and bad_deps:
+            raise ValueError(
+                f"Cannot record ACTIVE entry depending on REFUTED/INVALIDATED parents: {', '.join(bad_deps)}"
+            )
+        if not refuted and existing is not None and existing.get("status") == "REFUTED":
+            raise ValueError(
+                f"Refusing to silently reactivate REFUTED entry {existing['id']!r}; negative memory is sticky."
+            )
+
+        now = _now_utc()
+        status = "REFUTED" if refuted else "ACTIVE"
+        if existing is not None:
+            if not refuted and existing.get("status") == "ACTIVE":
+                if TIER_RANK[tier_u] > TIER_RANK.get(str(existing.get("tier") or "OBSERVED"), 0):
+                    existing["tier"] = tier_u
+            else:
+                existing["tier"] = tier_u
+            existing["status"] = status
+            if clean_ev:
+                existing["evidence"] = clean_ev
+            if deps:
+                existing["depends_on"] = merged_deps
+            if clean_reason:
+                existing["reason"] = clean_reason
+            if clean_hash:
+                existing["oracle_hash"] = clean_hash
+            existing["updated_utc"] = now
+            existing.pop("invalidated_by", None)
+            target = existing
+        else:
+            eid = req_id or _entry_id(clean_claim)
+            existing_ids = {str(e.get("id") or "") for e in entries}
+            suffix = 1
+            base_eid = eid
+            while eid in existing_ids:
+                suffix += 1
+                eid = f"{base_eid}_{suffix}"
+            target = {
+                "id": eid,
+                "status": status,
+                "tier": tier_u,
+                "claim": clean_claim,
+                "evidence": clean_ev,
+                "depends_on": deps,
+                "created_utc": now,
+                "updated_utc": now,
+            }
+            if clean_reason:
+                target["reason"] = clean_reason
+            if clean_hash:
+                target["oracle_hash"] = clean_hash
+            entries.append(target)
+
+        invalidated: list[str] = []
+        if refuted:
+            invalidated = _cascade_invalidate(entries, str(target["id"]))
+
+        _save_ledger_unlocked(path, data)
+        return target, invalidated
+
+
+def refute_entry(
+    path: str | Path,
+    *,
+    entry_id: str,
+    reason: str,
+    evidence: str = "",
+    oracle_hash: str = "",
+) -> tuple[dict[str, Any], list[str]]:
+    """Mark an existing ledger entry REFUTED and cascade-invalidate dependents."""
+    clean_reason = redact_text(reason.strip())
+    clean_ev = redact_text(evidence.strip())
+    clean_hash = redact_text(oracle_hash.strip())
+    if not (clean_reason or clean_ev):
+        raise ValueError("refute_entry requires non-empty --reason or --evidence.")
+
+    with _ledger_lock(path):
+        data = load_ledger(path)
+        entries: list[dict[str, Any]] = data["entries"]
+        target = next((e for e in entries if e.get("id") == entry_id), None)
+        if target is None:
+            raise KeyError(f"Ledger entry not found: {entry_id!r}")
+        target["status"] = "REFUTED"
+        if clean_reason:
+            target["reason"] = clean_reason
+        if clean_ev:
+            target["evidence"] = clean_ev
+        if clean_hash:
+            target["oracle_hash"] = clean_hash
+        target["updated_utc"] = _now_utc()
+        invalidated = _cascade_invalidate(entries, entry_id)
+        _save_ledger_unlocked(path, data)
+        return target, invalidated
+
+
+def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
+    counts = {"proven": 0, "tested": 0, "verified": 0, "observed": 0, "refuted": 0, "invalidated": 0}
+    for e in data.get("entries") or []:
+        st = str(e.get("status") or "ACTIVE").upper()
+        if st == "REFUTED":
+            counts["refuted"] += 1
+        elif st == "INVALIDATED":
+            counts["invalidated"] += 1
+        elif st == "ACTIVE":
+            t = str(e.get("tier") or "OBSERVED").lower()
+            if t in counts:
+                counts[t] += 1
+    return counts
+
+
+def format_rollover_index(path: str | Path, *, max_facts: int = 12) -> str:
+    """Emit a 1-line lazy rollover index plus pinned PROVEN/TESTED/REFUTED entries."""
+    p = Path(os.path.expanduser(str(path)))
+    data = load_ledger(p)
+    counts = ledger_counts(data)
+    name = str(data.get("name") or p.stem or "default")
+    hdr = (
+        f"[ledger:{name} proven={counts['proven']} tested={counts['tested']} "
+        f"verified={counts['verified']} observed={counts['observed']} "
+        f"refuted={counts['refuted']} invalidated={counts['invalidated']} file={p}]"
+    )
+    entries: list[dict[str, Any]] = data.get("entries") or []
+    pinned_active = [
+        e for e in entries
+        if e["status"] == "ACTIVE" and TIER_RANK[e["tier"]] >= PINNED_RANK
+    ]
+    refuted = [e for e in entries if e["status"] == "REFUTED"]
+    other_active = [
+        e for e in entries
+        if e["status"] == "ACTIVE" and TIER_RANK[e["tier"]] < PINNED_RANK
+    ]
+    # Highest tier first; within same tier, most recently updated first.
+    pinned_active.sort(key=lambda e: str(e.get("updated_utc") or ""), reverse=True)
+    pinned_active.sort(key=lambda e: -TIER_RANK[e["tier"]])
+    refuted.sort(key=lambda e: str(e.get("updated_utc") or ""), reverse=True)
+    other_active.sort(key=lambda e: str(e.get("updated_utc") or ""), reverse=True)
+
+    budget_other = max(0, max_facts - len(pinned_active) - len(refuted))
+    recent_other = other_active[:budget_other]
+
+    lines = [hdr]
+    if pinned_active:
+        lines.append("\n### Pinned Grounded Facts (PROVEN / TESTED)")
+        for e in pinned_active:
+            ev = f" — `{e['evidence']}`" if e.get("evidence") else ""
+            lines.append(f"- `{e['id']}` **[{e['tier']}]** {e['claim']}{ev}")
+    if refuted:
+        lines.append("\n### Negative Memory (REFUTED — Do Not Re-Propose)")
+        for e in refuted:
+            rsn = f" | reason: {e['reason']}" if e.get("reason") else ""
+            oh = f" | hash: `{e['oracle_hash']}`" if e.get("oracle_hash") else ""
+            lines.append(f"- `{e['id']}` **[REFUTED]** {e['claim']}{rsn}{oh}")
+    if recent_other:
+        lines.append("\n### Recent Verified / Observed")
+        for e in recent_other:
+            ev = f" — `{e['evidence']}`" if e.get("evidence") else ""
+            lines.append(f"- `{e['id']}` [{e['tier']}] {e['claim']}{ev}")
+    return "\n".join(lines).rstrip() + "\n"

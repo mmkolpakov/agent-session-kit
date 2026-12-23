@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import stat
 import subprocess
@@ -20,6 +21,14 @@ from .archive import (
 )
 from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
+from .ledger import (
+    DEFAULT_LEDGER_PATH,
+    TIERS,
+    add_entry,
+    format_rollover_index,
+    load_ledger,
+    refute_entry,
+)
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
@@ -114,6 +123,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         turns=args.turns,
         refresh=not args.no_refresh,
         roots=SourceRoots(),
+        ledger_path=args.ledger,
     )
     if args.out == "-":
         sys.stdout.write(md)
@@ -153,6 +163,57 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     for w in report.warnings:
         print(f"  Note: {w}")
     return 0
+
+
+def _cmd_ledger(args: argparse.Namespace) -> int:
+    act = args.ledger_cmd
+    if act == "add":
+        deps = [d.strip() for d in (args.depends_on or "").split(",") if d.strip()]
+        entry, invalidated = add_entry(
+            args.file,
+            claim=args.claim,
+            tier=args.tier,
+            evidence=args.evidence or "",
+            depends_on=deps,
+            refuted=args.refuted,
+            reason=args.reason or "",
+            oracle_hash=args.oracle_hash or "",
+            entry_id=args.id,
+        )
+        if args.json:
+            print(json.dumps({"entry": entry, "invalidated": invalidated}, indent=2, ensure_ascii=False))
+        else:
+            tag = "REFUTED" if entry["status"] == "REFUTED" else entry["tier"]
+            print(f"[{tag}] {entry['id']}: {entry['claim']}")
+            if invalidated:
+                print(f"  Cascade-invalidated dependents: {', '.join(invalidated)}")
+        return 0
+    if act == "refute":
+        entry, invalidated = refute_entry(
+            args.file,
+            entry_id=args.id,
+            reason=args.reason,
+            evidence=args.evidence or "",
+            oracle_hash=args.oracle_hash or "",
+        )
+        if args.json:
+            print(json.dumps({"entry": entry, "invalidated": invalidated}, indent=2, ensure_ascii=False))
+        else:
+            print(f"[REFUTED] {entry['id']}: {entry['claim']} (reason: {entry.get('reason', '')})")
+            if invalidated:
+                print(f"  Cascade-invalidated dependents: {', '.join(invalidated)}")
+        return 0
+    if act == "index":
+        sys.stdout.write(format_rollover_index(args.file, max_facts=args.max_facts))
+        return 0
+    if act == "show":
+        data = load_ledger(args.file)
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(format_rollover_index(args.file, max_facts=100))
+        return 0
+    raise ValueError(f"Unknown ledger command: {act}")
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -269,7 +330,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--turns", type=int, default=10, help="Number of recent turns (default 10).")
     p_ho.add_argument("--out", default=".ai/handoff/current.md", help="Output path or '-' for stdout.")
     p_ho.add_argument("--no-refresh", action="store_true", help="Skip running backup before export.")
+    p_ho.add_argument("--ledger", default=None, help="Optional Verified+Refuted ledger JSON to prepend to the handoff brief.")
     p_ho.set_defaults(func=_cmd_handoff)
+
+    p_led = sub.add_parser(
+        "ledger",
+        help="L2: lossless Verified + Refuted fact ledger (PROVEN/TESTED/VERIFIED/REFUTED + depends_on cascade).",
+    )
+    p_led.add_argument("--file", default=DEFAULT_LEDGER_PATH, help=f"Ledger JSON path (default: {DEFAULT_LEDGER_PATH}).")
+    led_sub = p_led.add_subparsers(dest="ledger_cmd", required=True)
+
+    p_la = led_sub.add_parser("add", help="Add or upgrade a grounded fact (or REFUTED negative-memory entry).")
+    p_la.add_argument("claim", help="Short factual claim or rejected hypothesis.")
+    p_la.add_argument("--tier", choices=TIERS, default="VERIFIED")
+    p_la.add_argument("--evidence", default="", help="Command output, exit code, SHA-256, or path:line.")
+    p_la.add_argument("--depends-on", default="", help="Comma-separated parent entry IDs.")
+    p_la.add_argument("--refuted", action="store_true", help="Record as REFUTED negative memory.")
+    p_la.add_argument("--reason", default="", help="Why this claim was refuted.")
+    p_la.add_argument("--oracle-hash", default="", help="Optional stderr/output hash for STUCK/dedup detection.")
+    p_la.add_argument("--id", default=None, help="Optional explicit entry ID.")
+    p_la.add_argument("--json", action="store_true")
+    p_la.set_defaults(func=_cmd_ledger)
+
+    p_lr = led_sub.add_parser("refute", help="Mark an existing entry REFUTED and cascade-invalidate dependents.")
+    p_lr.add_argument("id", help="Entry ID to refute.")
+    p_lr.add_argument("--reason", required=True, help="Counterexample or reason for refutation.")
+    p_lr.add_argument("--evidence", default="")
+    p_lr.add_argument("--oracle-hash", default="")
+    p_lr.add_argument("--json", action="store_true")
+    p_lr.set_defaults(func=_cmd_ledger)
+
+    p_li = led_sub.add_parser("index", help="Emit a 1-line rollover index + pinned PROVEN/TESTED/REFUTED entries.")
+    p_li.add_argument("--max-facts", type=int, default=12)
+    p_li.set_defaults(func=_cmd_ledger)
+
+    p_ls2 = led_sub.add_parser("show", help="Show the full ledger (Markdown or --json).")
+    p_ls2.add_argument("--json", action="store_true")
+    p_ls2.set_defaults(func=_cmd_ledger)
 
     p_cv = sub.add_parser(
         "convert",
@@ -300,6 +397,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (BundleError, FileNotFoundError, ValueError) as exc:
+    except (BundleError, FileNotFoundError, KeyError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

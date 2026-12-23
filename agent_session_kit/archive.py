@@ -383,6 +383,7 @@ def build_handoff_markdown(
     turns: int = 10,
     refresh: bool = True,
     roots: SourceRoots | None = None,
+    ledger_path: str | None = None,
 ) -> tuple[str, str]:
     """Return `(source_archive_path, handoff_markdown)` for a cross-agent handoff."""
     repo_abs = os.path.abspath(os.path.expanduser(repo_dir))
@@ -415,11 +416,24 @@ def build_handoff_markdown(
         "",
         f"Source archive: `{target}`",
         "",
+    ]
+    if ledger_path:
+        from .ledger import format_rollover_index
+
+        brief.extend([
+            "## Grounded Fact & Refutation Ledger",
+            "",
+            format_rollover_index(ledger_path).rstrip(),
+            "",
+            "---",
+            "",
+        ])
+    brief.extend([
         header,
         "",
         "---",
         f"## Recent Context (last {len(selected)} of {len(turn_blocks)} turns)",
         "",
         "\n".join(selected),
-    ]
+    ])
     return target, "\n".join(brief).strip() + "\n"

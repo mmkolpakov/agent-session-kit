@@ -508,5 +508,148 @@ class TestCliSmoke(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+class TestLedgerAndRollover(SyntheticFixturesMixin, unittest.TestCase):
+    def test_tiers_pinning_dedup_cascade_redaction_and_handoff_integration(self) -> None:
+        from agent_session_kit.ledger import (
+            add_entry,
+            format_rollover_index,
+            ledger_counts,
+            load_ledger,
+            refute_entry,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = os.path.join(tmp, "ledger.json")
+            # Trivial claim and PROVEN without evidence must be rejected
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="ok", tier="VERIFIED")
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="All unit tests pass cleanly", tier="PROVEN", evidence="")
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Rejected approach without explanation", refuted=True)
+
+            # Add root assumption + dependent claim + transitive dependent + PROVEN fact + secret redaction
+            e_root, _ = add_entry(
+                lp,
+                claim="Target host supports Hyper-V GPU passthrough cleanly",
+                tier="VERIFIED",
+                evidence="docs/arch.md:14",
+                entry_id="root_hv",
+            )
+            self.assertEqual(stat.S_IMODE(os.stat(lp).st_mode), 0o600)
+            e_dep1, _ = add_entry(
+                lp,
+                claim="Migrate desktop workloads into Hyper-V Gen2 VM",
+                tier="OBSERVED",
+                depends_on=[e_root["id"]],
+                entry_id="dep_vm",
+            )
+            e_dep2, _ = add_entry(
+                lp,
+                claim="Configure usbipd-win bridge into Hyper-V Gen2 VM",
+                tier="OBSERVED",
+                depends_on=[e_dep1["id"]],
+                entry_id="dep_usb",
+            )
+            e_proven, _ = add_entry(
+                lp,
+                claim="SSE streaming passes 21/21 unit tests under -W error",
+                tier="PROVEN",
+                evidence="python3 -W error -m unittest (exit 0) sk-secret1234567890abcdef",
+                entry_id="p_sse",
+            )
+            self.assertNotIn("sk-secret1234567890abcdef", e_proven["evidence"])
+            self.assertIn("[REDACTED_SK]", e_proven["evidence"])
+
+            # Duplicate claim upgrades tier instead of duplicating
+            e_up, _ = add_entry(
+                lp,
+                claim="  SSE streaming passes 21/21 unit tests under -W error ",
+                tier="TESTED",
+                evidence="pytest ok",
+            )
+            self.assertEqual(e_up["id"], "p_sse")
+            self.assertEqual(e_up["tier"], "PROVEN")  # does not downgrade PROVEN -> TESTED
+
+            # Refuting root must transitively invalidate dep_vm and dep_usb
+            _ref, inv = refute_entry(
+                lp,
+                entry_id="root_hv",
+                reason="Loses RTX GPU and starves 64GB host RAM",
+                oracle_hash="sha256:deadbeef",
+            )
+            self.assertEqual(set(inv), {"dep_vm", "dep_usb"})
+            counts = ledger_counts(load_ledger(lp))
+            self.assertEqual(counts["proven"], 1)
+            self.assertEqual(counts["refuted"], 1)
+            self.assertEqual(counts["invalidated"], 2)
+
+            # Rollover index keeps 1-line summary + pinned PROVEN + REFUTED negative memory
+            idx = format_rollover_index(lp, max_facts=5)
+            self.assertIn("[ledger:ledger proven=1 tested=0 verified=0 observed=0 refuted=1 invalidated=2", idx)
+            self.assertIn("Pinned Grounded Facts (PROVEN / TESTED)", idx)
+            self.assertIn("Negative Memory (REFUTED", idx)
+            self.assertIn("sha256:deadbeef", idx)
+            self.assertNotIn("dep_usb", idx)
+
+            # CLI smoke + handoff --ledger integration
+            self.assertEqual(cli_main(["ledger", "--file", lp, "index"]), 0)
+            roots = self._create_roots(tmp)
+            archive_dir = os.path.join(tmp, "archive")
+            run_backup(archive_dir, roots=roots, push=False)
+            _src, md = build_handoff_markdown(
+                "codex", "latest", repo_dir=archive_dir, turns=2, refresh=False, ledger_path=lp
+            )
+            self.assertIn("## Grounded Fact & Refutation Ledger", md)
+            self.assertIn("[REFUTED]", md)
+            self.assertIn("Parser refactored", md)
+
+            # Regression guards caught by cross-family Disprover audit:
+            # 1) Sticky negative memory + claim/id collision guard + unknown depends_on rejection
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Re-enabling refuted entry", entry_id="root_hv", tier="VERIFIED")
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Different claim colliding with existing id", entry_id="p_sse", tier="VERIFIED")
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Child depending on invalidated parent", tier="OBSERVED", depends_on=["dep_vm"])
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Child depending on typo parent id", tier="OBSERVED", depends_on=["f_does_not_exist"])
+            # 2) refute_entry rejects empty reason+evidence and redacts oracle_hash
+            with self.assertRaises(ValueError):
+                refute_entry(lp, entry_id="p_sse", reason="", evidence="")
+            ref_h, _ = add_entry(
+                lp,
+                claim="Leaked token inside oracle hash must be redacted",
+                refuted=True,
+                reason="failed probe",
+                oracle_hash="sk-leakHash1234567890abcdef",
+            )
+            self.assertNotIn("sk-leakHash1234567890abcdef", ref_h["oracle_hash"])
+            self.assertIn("[REDACTED_SK]", ref_h["oracle_hash"])
+            # 3) load_ledger rejects bool schema_version and non-dict / invalid entries
+            bad_bool = os.path.join(tmp, "bad_bool.json")
+            with open(bad_bool, "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": True, "entries": []}, fh)
+            with self.assertRaises(ValueError):
+                load_ledger(bad_bool)
+            bad_ent = os.path.join(tmp, "bad_ent.json")
+            with open(bad_ent, "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 1, "entries": [1]}, fh)
+            with self.assertRaises(ValueError):
+                load_ledger(bad_ent)
+            # 4) Recency ordering: updating an older VERIFIED entry puts it first in Recent Verified
+            lp2 = os.path.join(tmp, "recency.json")
+            add_entry(lp2, claim="Older verified observation one", tier="VERIFIED", entry_id="v_old")
+            add_entry(lp2, claim="Newer verified observation two", tier="VERIFIED", entry_id="v_new")
+            d2 = load_ledger(lp2)
+            d2["entries"][0]["updated_utc"] = "2026-12-23T12:00:00Z"
+            d2["entries"][1]["updated_utc"] = "2026-12-23T10:00:00Z"
+            from agent_session_kit.ledger import save_ledger
+            save_ledger(lp2, d2)
+            idx2 = format_rollover_index(lp2, max_facts=1)
+            self.assertIn("v_old", idx2)
+            self.assertNotIn("v_new", idx2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -35,7 +35,7 @@ Agent transcripts are not losslessly portable across tools. Provider-signed thin
 | Level | Commands | Scope | Fidelity | Limitations |
 |---|---|---|---|---|
 | **L1 — Machine-to-Machine** | `pack`, `restore` | Same agent across machines (`Antigravity -> Antigravity`, `Codex -> Codex`, `Claude Code -> Claude Code`) | Raw native files + `manifest.json` (`sha256` per file) + optional `$HOME` / workspace path remap | Raw bundles are not redacted by default; encrypt before transferring over untrusted storage |
-| **L2 — Cross-Agent Archive & Handoff** | `backup`, `list`, `search`, `handoff` | Any agent to any agent via redacted Markdown digests in a private Git archive | Readable turns, metadata, and Antigravity Markdown artifacts; `0700` dir, `flock`, `pre-commit` secret hook | Not a native resume format; long turns are clipped to keep the Git archive compact |
+| **L2 — Cross-Agent Archive, Handoff & Fact Ledger** | `backup`, `list`, `search`, `handoff`, `ledger` | Any agent to any agent via redacted Markdown digests + lossless Verified/Refuted JSON ledger | Readable turns + tiered facts (`PROVEN > TESTED > VERIFIED > OBSERVED`), negative memory (`REFUTED`), transitive `depends_on` invalidation, and lazy 1-line rollover index | Prose turns are clipped to keep the Git archive compact; put durable ground truth in `ledger` |
 | **L3 — Format Convert (`experimental`)** | `convert` | `Antigravity / Codex / Claude Code -> Codex / Claude Code` JSONL via canonical IR | Text user/assistant turns preserved (`Codex 0.178+` live-verified with `codex exec resume`; `Claude Code 2.1+` live-verified with `claude -p --resume`); prints explicit loss report + resume hint | Drops tool calls/results, provider `thinking_signature`, and encrypted reasoning blocks |
 
 ## Requirements
@@ -95,7 +95,12 @@ agent-session-kit backup --push
 agent-session-kit list --limit 15
 agent-session-kit search "migration"
 agent-session-kit handoff antigravity latest --turns 12 --out .ai/handoff/current.md
-agent-session-kit handoff antigravity latest --turns 12 --out - | dsh headless -
+agent-session-kit handoff antigravity latest --turns 12 --ledger .ai/ledger.json --out - | dsh headless -
+
+# Record grounded facts and negative memory (REFUTED) across context resets
+agent-session-kit ledger --file .ai/ledger.json add "Unit suite passes 21/21 under -W error" --tier TESTED --evidence "python3 -W error -m unittest (exit 0)"
+agent-session-kit ledger --file .ai/ledger.json add "Approach X broke ABI" --refuted --reason "Changed MetaSerializer.serialName" --oracle-hash "sha256:abc123"
+agent-session-kit ledger --file .ai/ledger.json index
 ```
 
 ### L3: Experimental JSONL conversion (`Antigravity / Codex / Claude -> Codex / Claude`)
