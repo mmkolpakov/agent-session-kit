@@ -1906,6 +1906,261 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
         for name, _pat, _repl in SECRET_RULES:
             self.assertIn(repr(name), PRE_COMMIT_HOOK_SCRIPT)
 
+    def test_prompt_hook_and_install_hooks_idempotent_and_fail_safe(self) -> None:
+        from pathlib import Path
+        from agent_session_kit.hooks import build_prompt_hook_context, install_prompt_hooks, run_prompt_hook
+        from agent_session_kit.ledger import add_entry
+        from agent_session_kit.notice import post_notice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "repo"
+            proj.mkdir()
+            ledger_p = proj / ".ai" / "ledger.json"
+            notices_p = root / "notices.json"
+            roles_p = root / "roles.json"
+
+            # Empty environment returns empty string and exits 0 silently
+            out_empty = io.StringIO()
+            rc_empty = run_prompt_hook(
+                fmt="claude",
+                cwd=str(proj),
+                notices_path=str(notices_p),
+                roles_path=str(roles_p),
+                stdin_stream=io.StringIO("{}"),
+                stdout_stream=out_empty,
+            )
+            self.assertEqual(rc_empty, 0)
+            self.assertEqual(out_empty.getvalue(), "")
+
+            # Populate ledger, active notice, and roles.json
+            add_entry(
+                ledger_p,
+                claim="Strict unit suite green",
+                tier="TESTED",
+                evidence="unittest exit 0",
+            )
+            post_notice("Released v1.8.0", path=notices_p, tag="release", authority="agent")
+            roles_p.write_text(
+                json.dumps({"schema_version": 1, "roles": {"critic": {"model": "m1"}, "scout": {"model": "m2"}}}),
+                encoding="utf-8",
+            )
+
+            ctx = build_prompt_hook_context(
+                proj,
+                notices_path=notices_p,
+                roles_path=roles_p,
+                max_chars=420,
+            )
+            self.assertTrue(ctx.startswith("[askit] "))
+            self.assertIn("tested=1", ctx)
+            self.assertIn("RELEASE[UNTRUSTED-PEER]: Released v1.8.0", ctx)
+            self.assertIn("roles(use role=): critic,scout", ctx)
+            self.assertLessEqual(len(ctx), 420)
+
+            # JSON hook output extracts cwd from stdin and emits Claude/Codex hookSpecificOutput
+            out_json = io.StringIO()
+            rc_json = run_prompt_hook(
+                fmt="claude",
+                notices_path=str(notices_p),
+                roles_path=str(roles_p),
+                stdin_stream=io.StringIO(json.dumps({"cwd": str(proj), "prompt": "hi"})),
+                stdout_stream=out_json,
+            )
+            self.assertEqual(rc_json, 0)
+            parsed = json.loads(out_json.getvalue())
+            self.assertEqual(parsed["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+            self.assertIn("Released v1.8.0", parsed["hookSpecificOutput"]["additionalContext"])
+
+            # Fail-safe: corrupt stdin & corrupt files MUST still exit 0
+            (proj / ".ai" / "ledger.json").write_text("{broken json", encoding="utf-8")
+            notices_p.write_text("{broken json", encoding="utf-8")
+            roles_p.write_text("{broken json", encoding="utf-8")
+            out_bad = io.StringIO()
+            rc_bad = run_prompt_hook(
+                fmt="codex",
+                cwd=str(proj),
+                notices_path=str(notices_p),
+                roles_path=str(roles_p),
+                stdin_stream=io.StringIO("not-json"),
+                stdout_stream=out_bad,
+            )
+            self.assertEqual(rc_bad, 0)
+            self.assertEqual(out_bad.getvalue(), "")
+
+            # install-hooks preserves existing PreToolUse and unrelated UserPromptSubmit hooks
+            home = root / "home"
+            (home / ".claude").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({
+                    "env": {"KEEP": "1"},
+                    "hooks": {
+                        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "/guard.sh"}]}],
+                        "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": "/custom-hook.sh"}]}],
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            (home / ".codex" / "hooks.json").write_text(
+                json.dumps({
+                    "hooks": {
+                        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "'/guard.sh'"}]}],
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # --check -> MISSING (CLI exit 1)
+            rc_chk = cli_main(["install-hooks", "--home", str(home), "--askit-bin", "/usr/local/bin/askit", "--check"])
+            self.assertEqual(rc_chk, 1)
+
+            # --dry-run does not modify files
+            res_dry = install_prompt_hooks(("claude", "codex"), home=home, askit_bin="/usr/local/bin/askit", dry_run=True)
+            self.assertEqual([s for _, s, _ in res_dry], ["DRY-RUN", "DRY-RUN"])
+            self.assertNotIn("UserPromptSubmit", json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))["hooks"])
+
+            # Real install merges cleanly + creates .bak-* backups
+            res_inst = install_prompt_hooks(("claude", "codex"), home=home, askit_bin="/usr/local/bin/askit")
+            self.assertEqual([s for _, s, _ in res_inst], ["UPDATED", "UPDATED"])
+            self.assertTrue(list((home / ".claude").glob("settings.json.bak-*")))
+            self.assertTrue(list((home / ".codex").glob("hooks.json.bak-*")))
+
+            claude_cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(claude_cfg["env"], {"KEEP": "1"})
+            self.assertEqual(claude_cfg["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+            self.assertEqual(len(claude_cfg["hooks"]["UserPromptSubmit"]), 2)
+            self.assertEqual(claude_cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/custom-hook.sh")
+            self.assertIn("prompt-hook --format claude", claude_cfg["hooks"]["UserPromptSubmit"][1]["hooks"][0]["command"])
+
+            codex_cfg = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertEqual(codex_cfg["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+            self.assertIn("prompt-hook --format codex", codex_cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
+
+            # Idempotent re-check -> OK (CLI exit 0)
+            rc_ok = cli_main(["install-hooks", "--home", str(home), "--askit-bin", "/usr/local/bin/askit", "--check"])
+            self.assertEqual(rc_ok, 0)
+
+            # Uninstall removes ONLY askit entries, preserving PreToolUse & /custom-hook.sh
+            res_un = install_prompt_hooks(("claude", "codex"), home=home, askit_bin="/usr/local/bin/askit", uninstall=True)
+            self.assertEqual([s for _, s, _ in res_un], ["REMOVED", "REMOVED"])
+            claude_after = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(claude_after["hooks"]["UserPromptSubmit"]), 1)
+            self.assertEqual(claude_after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/custom-hook.sh")
+            self.assertIn("PreToolUse", claude_after["hooks"])
+            codex_after = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("UserPromptSubmit", codex_after["hooks"])
+            self.assertIn("PreToolUse", codex_after["hooks"])
+
+            # Blind-review hardening regressions:
+            # 1) Shared matcher entry with user hook + askit hook: uninstall removes ONLY the askit hook object
+            # 2) Unrelated wrapper containing 'askit' & 'prompt-hook' as substrings is NEVER treated as managed
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({
+                    "hooks": {
+                        "UserPromptSubmit": [
+                            {
+                                "matcher": "",
+                                "hooks": [
+                                    {"type": "command", "command": "/usr/local/bin/my-askit-wrapper --note prompt-hook"},
+                                    {"type": "command", "command": "/usr/local/bin/askit prompt-hook --format claude"},
+                                ],
+                            }
+                        ]
+                    }
+                }) + "\n",
+                encoding="utf-8",
+            )
+            install_prompt_hooks(("claude",), home=home, askit_bin="/usr/local/bin/askit", uninstall=True)
+            cl_shared = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                cl_shared["hooks"]["UserPromptSubmit"][0]["hooks"],
+                [{"type": "command", "command": "/usr/local/bin/my-askit-wrapper --note prompt-hook"}],
+            )
+
+            # 3) Open pipe without EOF does NOT hang run_prompt_hook (exits 0 within timeout)
+            import time as _time
+            r_fd, w_fd = os.pipe()
+            try:
+                with os.fdopen(r_fd, "r", encoding="utf-8") as r_pipe:
+                    t0 = _time.monotonic()
+                    out_pipe = io.StringIO()
+                    rc_pipe = run_prompt_hook(
+                        fmt="plain",
+                        notices_path=str(notices_p),
+                        roles_path=str(roles_p),
+                        stdin_stream=r_pipe,
+                        stdout_stream=out_pipe,
+                    )
+                    self.assertEqual(rc_pipe, 0)
+                    self.assertLess(_time.monotonic() - t0, 1.0)
+            finally:
+                os.close(w_fd)
+
+    def test_l3_measured_conversion_fidelity_all_16_pairs(self) -> None:
+        from agent_session_kit.adapters import parse_session
+        from agent_session_kit.convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixtures: dict[str, str] = {}
+            ag_p = os.path.join(tmp, "ag.jsonl")
+            _write_jsonl(ag_p, [
+                {"type": "USER_INPUT", "created_at": "2026-12-24T10:00:00Z", "content": "Fix the retry timeout"},
+                {"type": "TOOL_CALL", "created_at": "2026-12-24T10:00:02Z", "name": "read_file", "arguments": {}},
+                {"type": "TOOL_RESULT", "created_at": "2026-12-24T10:00:03Z", "output": "timeout=30"},
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-24T10:00:05Z", "model": "demo", "content": "Raised timeout to 300s."},
+            ])
+            fixtures["antigravity"] = ag_p
+
+            cx_p = os.path.join(tmp, "codex.jsonl")
+            _write_jsonl(cx_p, [
+                {"timestamp": "2026-12-24T10:00:00Z", "ordinal": 0, "type": "session_meta", "payload": {"id": "s-cx", "cwd": "/work/demo"}},
+                {"timestamp": "2026-12-24T10:00:01Z", "ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix the retry timeout"}]}},
+                {"timestamp": "2026-12-24T10:00:02Z", "ordinal": 2, "type": "response_item", "payload": {"type": "reasoning", "encrypted_content": "enc"}},
+                {"timestamp": "2026-12-24T10:00:03Z", "ordinal": 3, "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "arguments": "{}"}},
+                {"timestamp": "2026-12-24T10:00:04Z", "ordinal": 4, "type": "response_item", "payload": {"type": "function_call_output", "output": "ok"}},
+                {"timestamp": "2026-12-24T10:00:05Z", "ordinal": 5, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Raised timeout to 300s."}]}},
+            ])
+            fixtures["codex"] = cx_p
+
+            cl_p = os.path.join(tmp, "claude.jsonl")
+            _write_jsonl(cl_p, [
+                {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": "s-cl", "timestamp": "2026-12-24T10:00:00Z", "cwd": "/work/demo", "message": {"role": "user", "content": [{"type": "text", "text": "Fix the retry timeout"}]}},
+                {"type": "assistant", "uuid": "u2", "parentUuid": "u1", "sessionId": "s-cl", "timestamp": "2026-12-24T10:00:05Z", "cwd": "/work/demo", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "p", "signature": "sig"}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}, {"type": "text", "text": "Raised timeout to 300s."}]}},
+                {"type": "user", "uuid": "u3", "parentUuid": "u2", "sessionId": "s-cl", "timestamp": "2026-12-24T10:00:06Z", "cwd": "/work/demo", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            ])
+            fixtures["claude"] = cl_p
+
+            for name in ("qwen", "gigacode"):
+                qp = os.path.join(tmp, f"{name}.jsonl")
+                _write_jsonl(qp, [
+                    {"uuid": "q1", "parentUuid": None, "sessionId": f"s-{name}", "timestamp": "2026-12-24T10:00:00Z", "type": "user", "cwd": "/work/demo", "message": {"role": "user", "parts": [{"text": "Fix the retry timeout"}]}},
+                    {"uuid": "q2", "parentUuid": "q1", "sessionId": f"s-{name}", "timestamp": "2026-12-24T10:00:05Z", "type": "assistant", "cwd": "/work/demo", "message": {"role": "model", "parts": [{"thought": True, "text": "t"}, {"functionCall": {"name": "read_file", "args": {}}}, {"text": "Raised timeout to 300s."}]}},
+                    {"uuid": "q3", "parentUuid": "q2", "sessionId": f"s-{name}", "timestamp": "2026-12-24T10:00:06Z", "type": "tool_result", "cwd": "/work/demo", "toolCallResult": {"callId": "c1", "resultDisplay": "ok"}},
+                ])
+                fixtures[name] = qp
+
+            expected_drops = {
+                "antigravity": {"antigravity_event:TOOL_CALL": 1, "antigravity_event:TOOL_RESULT": 1},
+                "codex": {"encrypted_reasoning": 1, "tool_call": 1, "tool_result": 1},
+                "claude": {"thinking_signature": 1, "tool_call": 1, "tool_result": 1},
+                "qwen": {"thought_block": 1, "tool_call": 1, "tool_result": 1},
+                "gigacode": {"thought_block": 1, "tool_call": 1, "tool_result": 1},
+            }
+            pairs = 0
+            for src in CONVERTIBLE_SOURCES:
+                for dst in CONVERTIBLE_TARGETS:
+                    if src == dst:
+                        continue
+                    pairs += 1
+                    out_p = os.path.join(tmp, f"{src}_to_{dst}.jsonl")
+                    rep = convert_session(src, dst, fixtures[src], out_p, target_cwd="/work/demo")
+                    self.assertEqual(rep.turns_converted, 2, f"{src}->{dst}")
+                    self.assertEqual(rep.dropped_items, expected_drops[src], f"{src}->{dst}")
+                    ir_rt = parse_session(dst, out_p)
+                    self.assertEqual([(t.role, t.text) for t in ir_rt.turns], [("user", "Fix the retry timeout"), ("assistant", "Raised timeout to 300s.")])
+            self.assertEqual(pairs, 16)
+
 
 if __name__ == "__main__":
     unittest.main()

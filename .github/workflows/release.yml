@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run strict test suite
+        run: python3 -W error -m unittest discover -s tests -v
+
+      - name: Build release archive and SHA256SUMS
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          git rev-parse --verify "refs/tags/${TAG}" >/dev/null
+          git archive --format=tar.gz --prefix="agent-session-kit-${TAG#v}/" -o "dist/agent-session-kit-${TAG}.tar.gz" "$TAG"
+          (cd dist && sha256sum "agent-session-kit-${TAG}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/agent-session-kit-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Extract changelog notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - "$TAG" <<'PY' > dist/notes.md
+          import re, sys
+          tag = sys.argv[1].lstrip("v")
+          txt = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(tag)}\].*?\n(.*?)(?=^## \[|\Z)", txt, re.M | re.S)
+          body = m.group(1).strip() if m else f"Release v{tag}."
+          print(body)
+          print("\n### Integrity\nVerify `SHA256SUMS` or GitHub build provenance attestation (`gh attestation verify`).")
+          PY
+          gh release create "$TAG" \
+            "dist/agent-session-kit-${TAG}.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "$TAG" \
+            --notes-file dist/notes.md

@@ -30,6 +30,12 @@ from .cycle import (
     record_cycle,
     reset_cycle_state,
 )
+from .hooks import (
+    DEFAULT_MAX_CHARS,
+    SUPPORTED_HOOK_AGENTS,
+    install_prompt_hooks,
+    run_prompt_hook,
+)
 from .ledger import (
     DEFAULT_LEDGER_PATH,
     DEFAULT_SCOPE,
@@ -54,6 +60,41 @@ from .notice import (
     list_notices,
     post_notice,
 )
+
+
+def _cmd_prompt_hook(args: argparse.Namespace) -> int:
+    return run_prompt_hook(
+        fmt=args.format,
+        cwd=args.cwd,
+        ledger_path=args.ledger,
+        notices_path=args.notices,
+        roles_path=args.roles,
+        max_chars=args.max_chars,
+    )
+
+
+def _cmd_install_hooks(args: argparse.Namespace) -> int:
+    raw_agent = (args.agent or "all").strip().lower()
+    is_all = raw_agent == "all"
+    agents = SUPPORTED_HOOK_AGENTS if is_all else tuple(a.strip().lower() for a in raw_agent.split(",") if a.strip())
+    bad = [a for a in agents if a not in SUPPORTED_HOOK_AGENTS]
+    if bad:
+        raise ValueError(f"Unsupported hook agent(s): {', '.join(bad)} (expected {', '.join(SUPPORTED_HOOK_AGENTS)} or 'all')")
+    results = install_prompt_hooks(
+        agents,
+        home=args.home,
+        askit_bin=args.askit_bin,
+        check=args.check,
+        dry_run=args.dry_run,
+        uninstall=args.uninstall,
+        skip_missing=is_all and not args.create_missing,
+    )
+    drift = 0
+    for agent, status, msg in results:
+        print(f"[{status:7s}] {agent:8s} {msg}")
+        if args.check and status in ("MISSING", "STALE"):
+            drift += 1
+    return 1 if (args.check and drift) else 0
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
@@ -654,6 +695,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Codex session_meta model_provider (default: 'bifrost'; pass '' to omit).",
     )
     p_cv.set_defaults(func=_cmd_convert)
+
+    p_ph = sub.add_parser(
+        "prompt-hook",
+        help="Optional UserPromptSubmit hook: emit 1-line ledger/notice/roles reminder (always exits 0).",
+    )
+    p_ph.add_argument("--format", choices=("claude", "codex", "json", "plain"), default="json")
+    p_ph.add_argument("--cwd", default=None, help="Workspace directory (defaults to stdin hook JSON cwd or current dir).")
+    p_ph.add_argument("--ledger", default=None, help="Explicit ledger JSON path (default: <cwd>/.ai/ledger.json if present).")
+    p_ph.add_argument("--notices", default=None, help="Explicit notices JSON path (default: ASKIT_NOTICES_PATH).")
+    p_ph.add_argument("--roles", default=None, help="Explicit Bifrost roles.json path (default: ~/.config/bifrost/roles.json if present).")
+    p_ph.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help=f"Max context characters (default: {DEFAULT_MAX_CHARS}).")
+    p_ph.set_defaults(func=_cmd_prompt_hook)
+
+    p_ih = sub.add_parser(
+        "install-hooks",
+        help="Opt-in idempotent installer for the 1-line UserPromptSubmit hook in Claude Code and Codex CLI.",
+    )
+    p_ih.add_argument("--agent", default="all", help="claude, codex, comma-separated list, or 'all' (default).")
+    p_ih.add_argument("--home", default=None, help="Target home directory (default: ~).")
+    p_ih.add_argument("--askit-bin", default=None, help="Explicit path to askit executable.")
+    p_ih.add_argument("--create-missing", action="store_true", help="Create missing agent config directories even with --agent all.")
+    p_ih.add_argument("--check", action="store_true", help="Report OK/MISSING/STALE/SKIPPED without writing.")
+    p_ih.add_argument("--dry-run", action="store_true", help="Preview hook changes without writing files.")
+    p_ih.add_argument("--uninstall", action="store_true", help="Remove only askit-managed UserPromptSubmit hooks.")
+    p_ih.set_defaults(func=_cmd_install_hooks)
 
     p_doc = sub.add_parser("doctor", help="Check local session directories and archive hardening.")
     p_doc.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)

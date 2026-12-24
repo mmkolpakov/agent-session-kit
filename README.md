@@ -89,6 +89,7 @@ Convert is lossy by nature: provider-signed thinking blocks, encrypted reasoning
 | `handoff` | Compact cross-agent Markdown summary (also supports `--out -` piping to other CLIs) |
 | `convert` | Best-effort JSONL conversion across Codex, Claude Code, Qwen Code, and GigaCode |
 | `doctor` | Checks local session directories, archive permissions, and pre-commit secret hook |
+| `prompt-hook` / `install-hooks` | Optional 1-line `UserPromptSubmit` hook for Claude Code / Codex CLI ([docs/workflows.md](docs/workflows.md)) |
 | `ledger` / `cycle` / `notice` / `metrics` | Optional structured-memory and multi-session helpers ([docs/workflows.md](docs/workflows.md)) |
 
 Run `askit --help` or `askit <command> --help` for flags.

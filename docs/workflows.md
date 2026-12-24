@@ -94,3 +94,18 @@ Inspect recent human-turn volume and transcript sizes across local sessions:
 ```bash
 askit metrics --hours 24
 ```
+
+## Optional 1-line prompt hook (`prompt-hook` / `install-hooks`)
+
+Front-load one short reminder line (~420 chars max) on every `UserPromptSubmit` in Claude Code and/or Codex CLI: active workspace `.ai/ledger.json` summary, up to 2 active non-expired notices (preserving `[UNTRUSTED-PEER]` labels), and configured Bifrost role names (only if `~/.config/bifrost/roles.json` exists).
+
+The hook is **opt-in** so installing `agent-session-kit` never modifies your editor/CLI hook files behind your back, and it is **fail-safe** (always exits `0` with empty stdout if nothing is active or on error):
+
+```bash
+askit install-hooks --check          # inspect ~/.claude/settings.json & ~/.codex/hooks.json
+askit install-hooks --dry-run        # preview merge (preserves existing PreToolUse hooks)
+askit install-hooks --agent all      # wire into detected clients with timestamped .bak backups
+askit install-hooks --uninstall      # remove only askit-managed UserPromptSubmit entries
+```
+
+In Codex CLI, open Codex and run `/hooks` once after wiring so Codex reviews and trusts the new `UserPromptSubmit` entry.

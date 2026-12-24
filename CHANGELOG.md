@@ -2,6 +2,12 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.8.0] - 2026-12-24
+
+- **Opt-in 1-line prompt hook (`askit prompt-hook` & `askit install-hooks`):** fast, fail-safe `UserPromptSubmit` hook (always exits `0`) that front-loads active `.ai/ledger.json` summary, active non-expired notices (keeping `[UNTRUSTED-PEER]` tags), and optional Bifrost role names (`~/.config/bifrost/roles.json` if present). `askit install-hooks` merges idempotently into `~/.claude/settings.json` and `~/.codex/hooks.json` while preserving existing hooks (e.g. `PreToolUse`), with timestamped `.bak` backups, `--check`, `--dry-run`, and `--uninstall`.
+- **Measured L3 conversion fidelity table:** added reproducible 16-pair `(source -> target)` turn-retention and dropped-item breakdown to `docs/compatibility.md` backed by round-trip unit tests.
+- **CI-built attested releases:** added `.github/workflows/release.yml` to test under `python3 -W error`, build `git archive` tarballs + `SHA256SUMS`, attest build provenance via `actions/attest-build-provenance@v2`, and publish GitHub Releases on `v*` tags.
+
 ## [1.7.3] - 2026-12-24
 
 - **Structural blind plane isolation (zero semantic regexes):** removed regex keyword blacklists from `ledger.py` / `archive.py` and replaced `--strict-blind` with structural invariants (`check_world_grounding_structure`): always forbids `world_grounding` entries from depending on `author_internal` entries, and under `--strict-blind` enforces external `--evidence` provenance and rejects local candidate `--oracle-hash` values.
