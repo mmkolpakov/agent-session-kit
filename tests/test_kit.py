@@ -2454,6 +2454,50 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             ])
             self.assertEqual(rc_allow, 0)
 
+    def test_git_root_workspace_resolution_and_ephemeral_dir_guard(self) -> None:
+        from pathlib import Path
+        from agent_session_kit.audit import record_audit
+        from agent_session_kit.hooks import build_prompt_hook_context, build_subagent_brief
+        from agent_session_kit.ledger import (
+            add_invariant,
+            find_workspace_root,
+            is_ephemeral_session_dir,
+            resolve_default_ledger_path,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "myrepo"
+            sub = repo / "packages" / "web"
+            sub.mkdir(parents=True)
+            (repo / ".git").mkdir()
+            (repo / "main.py").write_text("x = 1\n", encoding="utf-8")
+
+            # From nested subdir, find_workspace_root walks up to git root!
+            self.assertEqual(find_workspace_root(sub), repo.resolve())
+            self.assertEqual(resolve_default_ledger_path(sub), repo.resolve() / ".ai" / "ledger.json")
+            self.assertFalse(is_ephemeral_session_dir(repo / ".ai" / "ledger.json"))
+
+            # Ephemeral session root (derived via ephemeral_roots/SourceRoots/tempdir) outside git is flagged
+            custom_ephemeral = Path(tmp) / "agent-brain"
+            brain_p = custom_ephemeral / "abc" / ".ai" / "ledger.json"
+            self.assertTrue(is_ephemeral_session_dir(brain_p, ephemeral_roots=[custom_ephemeral.resolve()]))
+
+            # Nested git repo stops at its own .git boundary (never leaks upward to parent ledger)
+            add_invariant(repo / ".ai" / "ledger.json", kind="NEVER", rule="No custom emulators", authority="human")
+            nested = repo / "nested_subrepo"
+            (nested / "src").mkdir(parents=True)
+            (nested / ".git").write_text("gitdir: ../.git/modules/nested\n", encoding="utf-8")
+            self.assertEqual(find_workspace_root(nested / "src"), nested.resolve())
+
+            # Pin and audit at repo root are discovered from nested subdir by both hook and brief!
+            record_audit("sub-check", ["main.py"], root=repo, tier=2, verdict="PASS")  # -> UNVERIFIED
+            ctx = build_prompt_hook_context(sub, max_chars=400)
+            self.assertIn("No custom emulators", ctx)
+            self.assertIn("audit:UNVERIFIED(sub-check)", ctx)
+            brief = build_subagent_brief(sub, fmt="plain")
+            self.assertIn("No custom emulators", brief)
+            self.assertIn("sub-check (UNVERIFIED)", brief)
+
 
 if __name__ == "__main__":
     unittest.main()

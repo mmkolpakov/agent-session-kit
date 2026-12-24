@@ -62,10 +62,12 @@ from .ledger import (
     add_entry,
     add_invariant,
     format_rollover_index,
+    is_ephemeral_session_dir,
     list_invariants,
     load_ledger,
     refute_entry,
     remove_invariant,
+    resolve_default_ledger_path,
 )
 from .metrics import collect_session_metrics, format_metrics_markdown
 from .notice import (
@@ -109,9 +111,16 @@ def _cmd_brief(args: argparse.Namespace) -> int:
 
 def _cmd_pin(args: argparse.Namespace) -> int:
     act = args.pin_cmd
+    target_file = resolve_default_ledger_path(os.getcwd(), args.file)
     if act == "add":
+        if not args.file and is_ephemeral_session_dir(target_file):
+            print(
+                f"Warning: pinning to ephemeral session dir {target_file}; "
+                "pass --file <repo>/.ai/ledger.json so workspace hooks and subagents inherit this rule.",
+                file=sys.stderr,
+            )
         rec = add_invariant(
-            args.file,
+            target_file,
             kind=args.kind,
             rule=args.rule,
             scope=args.scope,
@@ -127,7 +136,7 @@ def _cmd_pin(args: argparse.Namespace) -> int:
         return 0
     if act == "list":
         invs = list_invariants(
-            args.file,
+            target_file,
             active_only=not args.all,
             scope=args.scope,
             kind=args.kind,
@@ -135,7 +144,7 @@ def _cmd_pin(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(invs, indent=2, ensure_ascii=False))
         elif not invs:
-            print(f"No pinned invariants in {args.file}.")
+            print(f"No pinned invariants in {target_file}.")
         else:
             for inv in invs:
                 st = "" if inv.get("active", True) else " [INACTIVE]"
@@ -143,7 +152,7 @@ def _cmd_pin(args: argparse.Namespace) -> int:
                 print(f"- {inv['id']} [{inv['kind']}:{inv['authority']}]{sc_tag}{st}: {inv['rule']}")
         return 0
     if act == "remove":
-        ok = remove_invariant(args.file, invariant_id=args.id, disable_only=args.disable)
+        ok = remove_invariant(target_file, invariant_id=args.id, disable_only=args.disable)
         if not ok:
             print(f"Invariant `{args.id}` not found.", file=sys.stderr)
             return 1
@@ -400,10 +409,17 @@ def _cmd_convert(args: argparse.Namespace) -> int:
 
 def _cmd_ledger(args: argparse.Namespace) -> int:
     act = args.ledger_cmd
+    target_file = resolve_default_ledger_path(os.getcwd(), args.file)
     if act == "add":
+        if not args.file and is_ephemeral_session_dir(target_file):
+            print(
+                f"Warning: writing ledger to ephemeral session dir {target_file}; "
+                "pass --file <repo>/.ai/ledger.json so workspace hooks and subagents see it.",
+                file=sys.stderr,
+            )
         deps = [d.strip() for d in (args.depends_on or "").split(",") if d.strip()]
         entry, invalidated = add_entry(
-            args.file,
+            target_file,
             claim=args.claim,
             tier=args.tier,
             evidence=args.evidence or "",
@@ -440,7 +456,7 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
         return 0
     if act == "refute":
         entry, invalidated = refute_entry(
-            args.file,
+            target_file,
             entry_id=args.id,
             reason=args.reason,
             evidence=args.evidence or "",
@@ -455,10 +471,10 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
                 print(f"  Cascade-invalidated dependents: {', '.join(invalidated)}")
         return 0
     if act == "index":
-        sys.stdout.write(format_rollover_index(args.file, max_facts=args.max_facts, scope=args.scope))
+        sys.stdout.write(format_rollover_index(target_file, max_facts=args.max_facts, scope=args.scope))
         return 0
     if act == "show":
-        data = load_ledger(args.file)
+        data = load_ledger(target_file)
         if args.scope:
             data = dict(data)
             data["entries"] = [
@@ -468,7 +484,7 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(data, indent=2, ensure_ascii=False))
         else:
-            sys.stdout.write(format_rollover_index(args.file, max_facts=100, scope=args.scope))
+            sys.stdout.write(format_rollover_index(target_file, max_facts=100, scope=args.scope))
         return 0
     raise ValueError(f"Unknown ledger command: {act}")
 
@@ -727,7 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
         "ledger",
         help="L2: lossless Verified + Refuted fact ledger (PROVEN/TESTED/VERIFIED/REFUTED + depends_on cascade).",
     )
-    p_led.add_argument("--file", default=DEFAULT_LEDGER_PATH, help=f"Ledger JSON path (default: {DEFAULT_LEDGER_PATH}).")
+    p_led.add_argument("--file", default=None, help="Ledger JSON path (default: ASKIT_LEDGER_PATH or nearest workspace/git root .ai/ledger.json).")
     led_sub = p_led.add_subparsers(dest="ledger_cmd", required=True)
 
     p_la = led_sub.add_parser("add", help="Add or upgrade a grounded fact (or REFUTED negative-memory entry).")
@@ -874,7 +890,7 @@ def build_parser() -> argparse.ArgumentParser:
         "pin",
         help="L2: pin durable NEVER/MUST invariants into .ai/ledger.json for mega-session recency & subagent inheritance.",
     )
-    p_pin.add_argument("--file", default=DEFAULT_LEDGER_PATH, help=f"Ledger JSON path (default: {DEFAULT_LEDGER_PATH}).")
+    p_pin.add_argument("--file", default=None, help="Ledger JSON path (default: ASKIT_LEDGER_PATH or nearest workspace/git root .ai/ledger.json).")
     pin_sub = p_pin.add_subparsers(dest="pin_cmd", required=True)
 
     p_pa = pin_sub.add_parser("add", help="Pin or update a NEVER/MUST invariant.")

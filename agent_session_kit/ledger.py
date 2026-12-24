@@ -46,6 +46,76 @@ _MIN_INVARIANT_CHARS = 4
 
 _MIN_CLAIM_CHARS = 8
 _WS_RE = re.compile(r"\s+")
+_MAX_ROOT_WALK = 24
+
+
+def find_workspace_root(start: str | Path | None = None) -> Path:
+    """Walk upward from `start` to locate `.ai/ledger.json` or the nearest `.git` boundary.
+
+    Stops at the nearest `.git` root (directory or worktree file) so nested repositories never
+    silently inherit an ancestor repo's ledger. Falls back to `start.resolve()` if none is found.
+    """
+    cur = Path(os.path.expanduser(str(start))).resolve() if start else Path.cwd().resolve()
+    if cur.is_file():
+        cur = cur.parent
+    probe = cur
+    for _ in range(_MAX_ROOT_WALK):
+        if (probe / ".ai" / "ledger.json").is_file():
+            return probe
+        if (probe / ".git").exists():
+            return probe
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    return cur
+
+
+def resolve_default_ledger_path(
+    cwd: str | Path | None = None,
+    explicit: str | Path | None = None,
+) -> Path:
+    """Resolve the target ledger path dynamically (explicit > ASKIT_LEDGER_PATH > git/workspace root)."""
+    if explicit:
+        return Path(os.path.expanduser(str(explicit)))
+    env_path = os.environ.get("ASKIT_LEDGER_PATH", "").strip()
+    if env_path:
+        return Path(os.path.expanduser(env_path))
+    return find_workspace_root(cwd) / ".ai" / "ledger.json"
+
+
+def _configured_ephemeral_roots() -> list[Path]:
+    """Derive ephemeral session/temp roots dynamically from SourceRoots, OS tempdir, and ASKIT_EPHEMERAL_ROOTS."""
+    from .adapters import SourceRoots
+
+    roots: list[Path] = [Path(tempfile.gettempdir()).resolve()]
+    sr = SourceRoots()
+    for raw in (sr.antigravity_dir, sr.codex_dir, sr.claude_dir, sr.qwen_dir, sr.gigacode_dir):
+        if raw:
+            roots.append(Path(os.path.expanduser(raw)).resolve())
+    for extra in (os.environ.get("ASKIT_EPHEMERAL_ROOTS") or "").split(os.pathsep):
+        if extra.strip():
+            roots.append(Path(os.path.expanduser(extra.strip())).resolve())
+    return roots
+
+
+def is_ephemeral_session_dir(
+    path: str | Path,
+    *,
+    ephemeral_roots: list[Path] | None = None,
+) -> bool:
+    """Return True if `path` sits inside an ephemeral agent-session or temp root outside any git repo."""
+    p = Path(os.path.expanduser(str(path))).resolve()
+    probe = p.parent if p.is_file() or p.suffix else p
+    for _ in range(_MAX_ROOT_WALK):
+        if (probe / ".git").exists():
+            return False
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    roots = ephemeral_roots if ephemeral_roots is not None else _configured_ephemeral_roots()
+    return any(p == root or p.is_relative_to(root) for root in roots)
 
 
 def check_world_grounding_structure(entries: list[dict[str, Any]]) -> list[str]:

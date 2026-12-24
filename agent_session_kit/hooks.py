@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .audit import check_audits, format_hook_audit_hint
-from .ledger import format_rollover_index, list_invariants, load_ledger
+from .ledger import find_workspace_root, format_rollover_index, list_invariants, load_ledger
 from .notice import DEFAULT_NOTICES_PATH, list_notices
 
 SUPPORTED_HOOK_AGENTS = ("claude", "codex")
@@ -125,8 +125,21 @@ def _resolve_ledger_path(cwd: str | Path | None, ledger_path: str | Path | None 
     if ledger_path:
         return Path(os.path.expanduser(str(ledger_path)))
     if cwd:
-        return Path(os.path.expanduser(str(cwd))) / ".ai" / "ledger.json"
+        root = find_workspace_root(cwd)
+        return root / ".ai" / "ledger.json"
     return None
+
+
+def _resolve_audits_root(cwd: str | Path | None, audits_path: str | Path | None = None) -> str | Path | None:
+    if audits_path or not cwd:
+        return cwd
+    direct = Path(os.path.expanduser(str(cwd))) / ".ai" / "audits.json"
+    if direct.is_file():
+        return cwd
+    root = find_workspace_root(cwd)
+    if (root / ".ai" / "audits.json").is_file():
+        return root
+    return cwd
 
 
 def _read_pins_hint(
@@ -201,7 +214,8 @@ def build_prompt_hook_context(
     audit_budget = max(0, min(int(cfg["audit_max"]), avail_total))
     ledger_budget = max(24, min(int(cfg["ledger_max"]), avail_total))
     pins_part = _read_pins_hint(cwd, ledger_path=ledger_path, max_chars=pin_budget) if pin_budget > 0 else ""
-    audit_part = format_hook_audit_hint(cwd, audits_path=audits_path, max_chars=audit_budget) if audit_budget > 0 else ""
+    audit_root = _resolve_audits_root(cwd, audits_path=audits_path)
+    audit_part = format_hook_audit_hint(audit_root, audits_path=audits_path, max_chars=audit_budget) if audit_budget > 0 else ""
     ledger_part = _read_ledger_hint(cwd, ledger_path=ledger_path, max_chars=ledger_budget)
     roles_part = _read_roles_hint(roles_path=roles_path)
     notices_part = _read_notices_hint(notices_path=notices_path, limit=int(cfg["notices_limit"]))
@@ -270,7 +284,8 @@ def build_subagent_brief(
 
     audits_res: list[dict[str, Any]] = []
     try:
-        audits_res = check_audits(root=cwd, audits_path=audits_path, fast_hook=False)
+        audit_root = _resolve_audits_root(cwd, audits_path=audits_path)
+        audits_res = check_audits(root=audit_root or cwd, audits_path=audits_path, fast_hook=False)
     except Exception:
         audits_res = []
 

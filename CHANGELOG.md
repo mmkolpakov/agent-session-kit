@@ -2,6 +2,10 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.10.1] - 2026-12-24
+
+- **Git/workspace-root resolution for `.ai/ledger.json` and `.ai/audits.json`:** added `find_workspace_root()`, `resolve_default_ledger_path()`, and `is_ephemeral_session_dir()` so `askit pin`, `askit ledger`, `askit brief`, and `askit prompt-hook` resolve from the nearest git/workspace root even when invoked from subdirectories (and read `ASKIT_LEDGER_PATH` dynamically). Emits a non-blocking `stderr` warning if `pin add` / `ledger add` falls back to an ephemeral brain/temp directory outside any git repo.
+
 ## [1.10.0] - 2026-12-24
 
 - **Durable mega-session invariants (`askit pin add|list|remove`):** added backwards-compatible `invariants` (`NEVER` / `MUST`, `human` / `oracle` / `agent`, scoped, secret-redacted, atomic file-locked) inside `.ai/ledger.json` and prioritized them at the top of `askit prompt-hook` (recency anchor, data-driven `ASKIT_HOOK_MAX_CHARS` budget defaulting to 640 chars) and `askit ledger index`.
