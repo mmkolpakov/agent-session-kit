@@ -24,6 +24,7 @@ from .audit import (
     AUDIT_TIERS,
     AUDIT_VERDICTS,
     DEFAULT_AUDITS_REL,
+    DEFAULT_ORACLE_TIMEOUT_S,
     check_audits,
     format_audit_report,
     record_audit,
@@ -40,8 +41,10 @@ from .cycle import (
     reset_cycle_state,
 )
 from .hooks import (
+    DEFAULT_BRIEF_MAX_CHARS,
     DEFAULT_MAX_CHARS,
     SUPPORTED_HOOK_AGENTS,
+    build_subagent_brief,
     collect_mcp_parity,
     install_prompt_hooks,
     run_prompt_hook,
@@ -49,15 +52,20 @@ from .hooks import (
 from .ledger import (
     DEFAULT_LEDGER_PATH,
     DEFAULT_SCOPE,
+    INVARIANT_AUTHORITIES,
+    INVARIANT_KINDS,
     SCOPES,
     SOURCES,
     SYNTHETIC_SOURCE,
     TIERS,
     WORLD_SCOPE,
     add_entry,
+    add_invariant,
     format_rollover_index,
+    list_invariants,
     load_ledger,
     refute_entry,
+    remove_invariant,
 )
 from .metrics import collect_session_metrics, format_metrics_markdown
 from .notice import (
@@ -84,6 +92,67 @@ def _cmd_prompt_hook(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_brief(args: argparse.Namespace) -> int:
+    text = build_subagent_brief(
+        cwd=args.cwd,
+        ledger_path=args.ledger,
+        audits_path=args.audits,
+        notices_path=args.notices,
+        scope=args.scope,
+        max_chars=args.max_chars,
+        fmt=args.format,
+    )
+    if text:
+        sys.stdout.write(text)
+    return 0
+
+
+def _cmd_pin(args: argparse.Namespace) -> int:
+    act = args.pin_cmd
+    if act == "add":
+        rec = add_invariant(
+            args.file,
+            kind=args.kind,
+            rule=args.rule,
+            scope=args.scope,
+            authority=args.authority,
+            reason=args.reason or "",
+            invariant_id=args.id,
+        )
+        if args.json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            sc_tag = f" ({rec['scope']})" if rec["scope"] != "global" else ""
+            print(f"[{rec['kind']}:{rec['authority']}]{sc_tag} {rec['id']}: {rec['rule']}")
+        return 0
+    if act == "list":
+        invs = list_invariants(
+            args.file,
+            active_only=not args.all,
+            scope=args.scope,
+            kind=args.kind,
+        )
+        if args.json:
+            print(json.dumps(invs, indent=2, ensure_ascii=False))
+        elif not invs:
+            print(f"No pinned invariants in {args.file}.")
+        else:
+            for inv in invs:
+                st = "" if inv.get("active", True) else " [INACTIVE]"
+                sc_tag = f" ({inv['scope']})" if inv["scope"] != "global" else ""
+                print(f"- {inv['id']} [{inv['kind']}:{inv['authority']}]{sc_tag}{st}: {inv['rule']}")
+        return 0
+    if act == "remove":
+        ok = remove_invariant(args.file, invariant_id=args.id, disable_only=args.disable)
+        if not ok:
+            print(f"Invariant `{args.id}` not found.", file=sys.stderr)
+            return 1
+        verb = "Disabled" if args.disable else "Removed"
+        print(f"{verb} invariant `{args.id}`.")
+        return 0
+    raise ValueError(f"Unknown pin subcommand: {act}")
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     cmd = args.audit_cmd
     if cmd == "record":
@@ -107,13 +176,21 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             excludes=raw_excludes,
             note=args.note,
             anchor=args.anchor,
+            oracle_cmd=args.run_oracle or args.oracle_cmd or "",
+            run_oracle=bool(args.run_oracle),
+            oracle_timeout_s=args.oracle_timeout,
+            oracle_exit=args.oracle_exit,
+            oracle_digest=args.oracle_digest or "",
+            coverage=args.coverage,
+            require_oracle=not args.allow_unverified,
         )
         if args.json:
             print(json.dumps(rec, indent=2, ensure_ascii=False))
         else:
+            extra = f" [downgraded: {rec['unverified_reason']}]" if rec.get("unverified_reason") else ""
             print(
                 f"Recorded T{rec['tier']} audit `{rec['name']}` ({rec['verdict']}, "
-                f"{len(rec['files'])} files, id={rec['receipt_id']})"
+                f"{len(rec['files'])} files, id={rec['receipt_id']}){extra}"
             )
         return 0
 
@@ -790,8 +867,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_ph.add_argument("--notices", default=None, help="Explicit notices JSON path (default: ASKIT_NOTICES_PATH).")
     p_ph.add_argument("--roles", default=None, help="Explicit Bifrost roles.json path (default: ~/.config/bifrost/roles.json if present).")
     p_ph.add_argument("--audits", default=None, help=f"Explicit audits JSON path (default: <cwd>/{DEFAULT_AUDITS_REL} if present).")
-    p_ph.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help=f"Max context characters (default: {DEFAULT_MAX_CHARS}).")
+    p_ph.add_argument("--max-chars", type=int, default=None, help=f"Max context characters (default: ASKIT_HOOK_MAX_CHARS or {DEFAULT_MAX_CHARS}).")
     p_ph.set_defaults(func=_cmd_prompt_hook)
+
+    p_pin = sub.add_parser(
+        "pin",
+        help="L2: pin durable NEVER/MUST invariants into .ai/ledger.json for mega-session recency & subagent inheritance.",
+    )
+    p_pin.add_argument("--file", default=DEFAULT_LEDGER_PATH, help=f"Ledger JSON path (default: {DEFAULT_LEDGER_PATH}).")
+    pin_sub = p_pin.add_subparsers(dest="pin_cmd", required=True)
+
+    p_pa = pin_sub.add_parser("add", help="Pin or update a NEVER/MUST invariant.")
+    p_pa.add_argument("rule", help="Concise invariant rule (secrets are redacted).")
+    p_pa.add_argument("--kind", choices=INVARIANT_KINDS, default="NEVER", help="NEVER (prohibition) or MUST (requirement).")
+    p_pa.add_argument("--scope", default="global", help="Optional scope tag (default: global).")
+    p_pa.add_argument("--authority", choices=INVARIANT_AUTHORITIES, default="agent", help="agent (default, non-expanding), oracle, or human.")
+    p_pa.add_argument("--reason", default="", help="Optional short rationale.")
+    p_pa.add_argument("--id", default=None, help="Optional explicit invariant ID.")
+    p_pa.add_argument("--json", action="store_true")
+    p_pa.set_defaults(func=_cmd_pin)
+
+    p_pl = pin_sub.add_parser("list", help="List pinned invariants.")
+    p_pl.add_argument("--all", action="store_true", help="Include disabled invariants.")
+    p_pl.add_argument("--scope", default=None, help="Filter to global + matching scope.")
+    p_pl.add_argument("--kind", choices=INVARIANT_KINDS, default=None)
+    p_pl.add_argument("--json", action="store_true")
+    p_pl.set_defaults(func=_cmd_pin)
+
+    p_pr = pin_sub.add_parser("remove", help="Remove (or --disable) a pinned invariant by ID.")
+    p_pr.add_argument("id", help="Invariant ID (p_...).")
+    p_pr.add_argument("--disable", action="store_true", help="Soft-disable instead of deleting.")
+    p_pr.set_defaults(func=_cmd_pin)
+
+    p_br = sub.add_parser(
+        "brief",
+        help="L2: emit a compact subagent inheritance brief (pinned NEVER/MUST + audits + REFUTED + grounded facts).",
+    )
+    p_br.add_argument("--cwd", default=".", help="Workspace directory (default: current directory).")
+    p_br.add_argument("--ledger", default=None, help="Explicit ledger JSON path (default: <cwd>/.ai/ledger.json).")
+    p_br.add_argument("--audits", default=None, help=f"Explicit audits JSON path (default: <cwd>/{DEFAULT_AUDITS_REL}).")
+    p_br.add_argument("--notices", nargs="?", const=DEFAULT_NOTICES_PATH, default=None, help="Optionally include active shared notices.")
+    p_br.add_argument("--scope", default=None, help="Optional invariant scope filter (includes global + scope).")
+    p_br.add_argument("--max-chars", type=int, default=None, help=f"Max brief characters (default: ASKIT_BRIEF_MAX_CHARS or {DEFAULT_BRIEF_MAX_CHARS}).")
+    p_br.add_argument("--format", choices=("md", "plain", "json"), default="md")
+    p_br.set_defaults(func=_cmd_brief)
 
     p_au = sub.add_parser(
         "audit",
@@ -801,7 +920,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--file", default=None, help=f"Audits store JSON path (default: <root>/{DEFAULT_AUDITS_REL}).")
     au_sub = p_au.add_subparsers(dest="audit_cmd", required=True)
 
-    p_ar = au_sub.add_parser("record", help="Record a content-addressed receipt over files/globs.")
+    p_ar = au_sub.add_parser("record", help="Record a content-addressed, oracle-bound receipt over files/globs.")
     p_ar.add_argument("name", help="Audit scope name (e.g. blind-matrix, code-audit).")
     p_ar.add_argument(
         "--inputs",
@@ -814,6 +933,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--exclude", action="append", default=[], help="Extra relative exclude glob(s) (comma-separated or repeatable).")
     p_ar.add_argument("--note", default="", help="Optional short summary note (secrets redacted).")
     p_ar.add_argument("--anchor", default="", help="Optional provenance anchor (e.g. git tag or commit SHA).")
+    p_ar.add_argument("--run-oracle", default="", help="Execute deterministic oracle command (shell=False) and bind exit code + output SHA-256.")
+    p_ar.add_argument("--oracle-cmd", default="", help="Pre-run oracle command string (pair with --oracle-exit 0 and optional --oracle-digest).")
+    p_ar.add_argument("--oracle-exit", type=int, default=None, help="Pre-run oracle exit code (0 = pass; non-zero forces FAIL).")
+    p_ar.add_argument("--oracle-digest", default="", help="Pre-run oracle output/log SHA-256 digest.")
+    p_ar.add_argument("--oracle-timeout", type=int, default=DEFAULT_ORACLE_TIMEOUT_S, help=f"Timeout in seconds for --run-oracle (default: {DEFAULT_ORACLE_TIMEOUT_S}).")
+    p_ar.add_argument("--coverage", action="append", default=[], help="Verified coverage axes (comma-separated or repeatable, e.g. light,dark,tailscale).")
+    p_ar.add_argument("--allow-unverified", action="store_true", help="Allow PASS without oracle proof (records oracle_verified=false; otherwise downgraded to UNVERIFIED).")
     p_ar.add_argument("--json", action="store_true")
     p_ar.set_defaults(func=_cmd_audit)
 

@@ -2,6 +2,12 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.10.0] - 2026-12-24
+
+- **Durable mega-session invariants (`askit pin add|list|remove`):** added backwards-compatible `invariants` (`NEVER` / `MUST`, `human` / `oracle` / `agent`, scoped, secret-redacted, atomic file-locked) inside `.ai/ledger.json` and prioritized them at the top of `askit prompt-hook` (recency anchor, data-driven `ASKIT_HOOK_MAX_CHARS` budget defaulting to 640 chars) and `askit ledger index`.
+- **Subagent inheritance brief (`askit brief`):** added `build_subagent_brief()` (`--format md|plain|json`, `--scope`, `--max-chars`) so orchestrators across Antigravity, Codex, and Claude inject pinned `NEVER`/`MUST` invariants, `REFUTED` negative memory, and live audit status into every spawned subagent without leaking 400K-token parent history.
+- **Oracle-bound audit receipts (`askit audit record`):** added `--run-oracle` (safe `shell=False` execution binding `exit_code` + SHA-256 output digest), `--oracle-cmd` / `--oracle-exit` / `--oracle-digest`, `--coverage` axes, and fail-closed `UNVERIFIED` downgrade whenever `PASS` is requested without verified oracle proof (unless explicitly opted in via `--allow-unverified`). `audit:UNVERIFIED(...)` surfaces in `prompt-hook` / `brief` and exits `1` under `audit check --strict`.
+
 ## [1.9.1] - 2026-12-24
 
 - **Cross-client MCP parity report in `askit doctor`:** added `collect_mcp_parity()` in `agent_session_kit/hooks.py` and surfaced configured enabled MCP servers and per-client parity gaps across detected Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`), Qwen Code, and Antigravity configs (server names only, zero secrets read).

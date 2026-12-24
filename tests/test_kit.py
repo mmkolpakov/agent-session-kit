@@ -2125,19 +2125,26 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             with self.assertRaises(ValueError):
                 record_audit("bad3", ["missing/*.tex"], root=root)
 
-            # 2) Record Tier 3 receipt; .ai/audits.json and node_modules excluded automatically (no self-invalidation)
+            # 2) Record Tier 3 receipt with declared oracle digest; .ai/audits.json and node_modules excluded automatically
             rec1 = record_audit(
                 "blind-matrix",
                 ["paper.tex", "cover.md", "src/**/*.py"],
                 root=root,
                 tier=3,
                 verdict="PASS",
+                oracle_cmd="pytest -q",
+                oracle_exit=0,
+                oracle_digest="sha256:0123456789abcdef0123456789abcdef",
+                coverage=["light", "dark"],
                 note="3-family blind matrix",
             )
             self.assertEqual(sorted(rec1["files"].keys()), ["cover.md", "paper.tex", "src/sim.py"])
+            self.assertEqual(rec1["verdict"], "PASS")
+            self.assertTrue(rec1["oracle_verified"])
+            self.assertEqual(rec1["oracle_proof_mode"], "declared")
             self.assertTrue(rec1["receipt_id"].startswith("a_"))
 
-            # Re-recording after touch-only produces identical content-addressed receipt_id!
+            # Re-recording after touch-only with identical inputs/coverage/oracle produces identical receipt_id!
             os.utime(root / "paper.tex", (1700000000, 1700000000))
             res_touch = check_audits(root=root, fast_hook=True)
             self.assertEqual(res_touch[0]["status"], "FRESH")  # hash-confirmed touch != STALE
@@ -2147,6 +2154,10 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 root=root,
                 tier=3,
                 verdict="PASS",
+                oracle_cmd="pytest -q",
+                oracle_exit=0,
+                oracle_digest="sha256:0123456789abcdef0123456789abcdef",
+                coverage=["dark", "light"],
             )
             self.assertEqual(rec1["receipt_id"], rec2["receipt_id"])
 
@@ -2200,7 +2211,7 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             # - nested slash-free exclude ('vendor') prunes dir without descending into nested vendor/
             (root / "src" / "vendor").mkdir(parents=True)
             (root / "src" / "vendor" / "big.py").write_text("ignored\n", encoding="utf-8")
-            rec_ex = record_audit("no-vendor", ["src/**/*.py"], root=root, excludes=["vendor"])
+            rec_ex = record_audit("no-vendor", ["src/**/*.py"], root=root, excludes=["vendor"], require_oracle=False)
             self.assertNotIn("src/vendor/big.py", rec_ex["files"])
 
             # - tiny max_chars NEVER slices mid-audit token and stays <= max_chars
@@ -2309,6 +2320,139 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                     ir_rt = parse_session(dst, out_p)
                     self.assertEqual([(t.role, t.text) for t in ir_rt.turns], [("user", "Fix the retry timeout"), ("assistant", "Raised timeout to 300s.")])
             self.assertEqual(pairs, 16)
+
+    def test_pins_recency_hook_and_subagent_brief(self) -> None:
+        from pathlib import Path
+        from agent_session_kit.cli import main as cli_main
+        from agent_session_kit.hooks import build_prompt_hook_context, build_subagent_brief
+        from agent_session_kit.ledger import add_entry, add_invariant, list_invariants, remove_invariant
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / ".ai" / "ledger.json"
+
+            # Backwards-compatible legacy ledger without 'invariants' key loads cleanly
+            lp.parent.mkdir(parents=True)
+            lp.write_text(json.dumps({"schema_version": 1, "name": "demo", "entries": []}), encoding="utf-8")
+            self.assertEqual(list_invariants(lp), [])
+
+            # Pin NEVER/MUST invariants (human sorted before agent, NEVER before MUST, secrets redacted)
+            p_agent = add_invariant(lp, kind="MUST", rule="Run unit tests", authority="agent", scope="backend")
+            p_human_must = add_invariant(lp, kind="MUST", rule="Test light and dark themes", authority="human")
+            p_human_never = add_invariant(
+                lp,
+                kind="NEVER",
+                rule="Never add crude LOC CI self-blocks (token sk-123456789012345678901234)",
+                authority="human",
+            )
+            self.assertNotIn("sk-1234567890", p_human_never["rule"])
+            ordered = list_invariants(lp)
+            self.assertEqual([x["id"] for x in ordered], [p_human_never["id"], p_human_must["id"], p_agent["id"]])
+
+            # Scope filtering returns global + matching scope only
+            scoped_ui = list_invariants(lp, scope="ui")
+            self.assertEqual([x["id"] for x in scoped_ui], [p_human_never["id"], p_human_must["id"]])
+
+            # Recency prompt-hook surfaces pins FIRST even alongside notices
+            ctx = build_prompt_hook_context(root, max_chars=400)
+            self.assertTrue(ctx.startswith("[askit] pins: [NEVER]"))
+            self.assertIn("Test light and dark themes", ctx)
+
+            # Add REFUTED + PROVEN facts and generate subagent inheritance brief (md + json)
+            add_entry(lp, claim="Light-only Playwright is sufficient", refuted=True, reason="Missed dark theme leaks")
+            add_entry(lp, claim="Gzip enabled on static server", tier="PROVEN", evidence="curl -I -> gzip")
+            brief_md = build_subagent_brief(root, scope="ui", max_chars=2000, fmt="md")
+            self.assertIn("Pinned Invariants (NEVER / MUST)", brief_md)
+            self.assertIn("Never add crude LOC CI self-blocks", brief_md)
+            self.assertIn("Light-only Playwright is sufficient", brief_md)
+            self.assertIn("Gzip enabled on static server", brief_md)
+            self.assertNotIn("Run unit tests", brief_md)  # filtered out by scope='ui'
+
+            brief_json = json.loads(build_subagent_brief(root, scope="ui", fmt="json"))
+            self.assertEqual(len(brief_json["invariants"]), 2)
+            self.assertEqual(len(brief_json["refuted"]), 1)
+
+            # Soft-disable hides from active_only, then hard remove deletes
+            self.assertTrue(remove_invariant(lp, invariant_id=p_agent["id"], disable_only=True))
+            self.assertEqual(len(list_invariants(lp, active_only=True)), 2)
+            self.assertEqual(len(list_invariants(lp, active_only=False)), 3)
+            self.assertEqual(cli_main(["pin", "--file", str(lp), "remove", p_agent["id"]]), 0)
+            self.assertEqual(len(list_invariants(lp, active_only=False)), 2)
+
+    def test_audit_oracle_binding_and_fail_closed_unverified(self) -> None:
+        import sys
+        from pathlib import Path
+        from agent_session_kit.audit import format_hook_audit_hint, record_audit
+        from agent_session_kit.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+            # 1) PASS without oracle proof (or declared exit=0 without digest) -> fail-closed UNVERIFIED
+            rec_unv = record_audit("ui-wave", ["app.py"], root=root, tier=2, verdict="PASS")
+            self.assertEqual(rec_unv["verdict"], "UNVERIFIED")
+            self.assertFalse(rec_unv["oracle_verified"])
+            self.assertEqual(rec_unv["unverified_reason"], "missing_oracle_proof")
+            rec_nodig = record_audit("ui-wave", ["app.py"], root=root, tier=2, verdict="PASS", oracle_cmd="pytest", oracle_exit=0)
+            self.assertEqual(rec_nodig["verdict"], "UNVERIFIED")
+            self.assertEqual(rec_nodig["unverified_reason"], "missing_oracle_digest")
+            self.assertIn("audit:UNVERIFIED(ui-wave)", format_hook_audit_hint(root))
+            self.assertEqual(cli_main(["audit", "--root", str(root), "check", "--strict"]), 1)
+
+            # 2) --run-oracle with passing command (shell=False) -> PASS + digest + coverage -> --strict exits 0
+            rec_ok = record_audit(
+                "ui-wave",
+                ["app.py"],
+                root=root,
+                tier=2,
+                verdict="PASS",
+                oracle_cmd=f"{sys.executable} -c \"print('green')\"",
+                run_oracle=True,
+                coverage=["Light,DARK", "tailscale"],
+            )
+            self.assertEqual(rec_ok["verdict"], "PASS")
+            self.assertTrue(rec_ok["oracle_verified"])
+            self.assertEqual(rec_ok["oracle_proof_mode"], "executed")
+            self.assertEqual(rec_ok["oracle"]["exit_code"], 0)
+            self.assertTrue(rec_ok["oracle"]["executed"])
+            self.assertEqual(len(rec_ok["oracle"]["digest"]), 64)
+            self.assertEqual(rec_ok["coverage"], ["dark", "light", "tailscale"])
+            self.assertEqual(format_hook_audit_hint(root), "")
+            self.assertEqual(cli_main(["audit", "--root", str(root), "check", "--strict"]), 0)
+
+            # 3) --run-oracle with non-zero exit or missing binary overrides PASS -> FAIL cleanly (no crash)
+            rec_fail = record_audit(
+                "ui-wave",
+                ["app.py"],
+                root=root,
+                tier=2,
+                verdict="PASS",
+                oracle_cmd=f"{sys.executable} -c \"import sys; sys.exit(2)\"",
+                run_oracle=True,
+            )
+            self.assertEqual(rec_fail["verdict"], "FAIL")
+            self.assertFalse(rec_fail["oracle_verified"])
+            self.assertEqual(rec_fail["oracle"]["exit_code"], 2)
+
+            rec_missing_bin = record_audit(
+                "ui-wave",
+                ["app.py"],
+                root=root,
+                tier=2,
+                verdict="PASS",
+                oracle_cmd="definitely-nonexistent-oracle-binary-xyz",
+                run_oracle=True,
+            )
+            self.assertEqual(rec_missing_bin["verdict"], "FAIL")
+            self.assertEqual(rec_missing_bin["oracle"]["exit_code"], 127)
+
+            # 4) Explicit --allow-unverified records PASS with oracle_verified=False
+            rc_allow = cli_main([
+                "audit", "--root", str(root), "record", "doc-only",
+                "--inputs", "app.py", "--tier", "3", "--verdict", "PASS", "--allow-unverified",
+            ])
+            self.assertEqual(rc_allow, 0)
 
 
 if __name__ == "__main__":

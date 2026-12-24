@@ -37,6 +37,13 @@ SCOPES = ("author_internal", "world_grounding")
 DEFAULT_SCOPE = "author_internal"
 WORLD_SCOPE = "world_grounding"
 
+INVARIANT_KINDS = ("NEVER", "MUST")
+INVARIANT_AUTHORITIES = ("human", "oracle", "agent")
+_INVARIANT_AUTH_RANK = {"human": 0, "oracle": 1, "agent": 2}
+_INVARIANT_KIND_RANK = {"NEVER": 0, "MUST": 1}
+_INVARIANT_SCOPE_RE = re.compile(r"\A[A-Za-z0-9_.:/-]{1,64}\Z")
+_MIN_INVARIANT_CHARS = 4
+
 _MIN_CLAIM_CHARS = 8
 _WS_RE = re.compile(r"\s+")
 
@@ -80,12 +87,18 @@ def _entry_id(claim: str) -> str:
     return "f_" + hashlib.sha256(_normalize_claim(claim).encode("utf-8")).hexdigest()[:10]
 
 
+def _invariant_id(kind: str, rule: str) -> str:
+    norm = f"{kind.strip().upper()}::{_normalize_claim(rule)}"
+    return "p_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10]
+
+
 def _default_payload(name: str = "default") -> dict[str, Any]:
     return {
         "schema_version": LEDGER_SCHEMA_VERSION,
         "name": name,
         "updated_utc": _now_utc(),
         "entries": [],
+        "invariants": [],
     }
 
 
@@ -180,6 +193,37 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
     return norm
 
 
+def _validate_invariant(raw: Any, idx: int, path: Path) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"Corrupt invariant #{idx} (expected object) in {path}")
+    pid = raw.get("id")
+    rule = raw.get("rule")
+    if not isinstance(pid, str) or not pid.strip():
+        raise ValueError(f"Corrupt invariant #{idx} (missing string id) in {path}")
+    if not isinstance(rule, str) or not rule.strip():
+        raise ValueError(f"Corrupt invariant {pid!r} (missing string rule) in {path}")
+    kind = str(raw.get("kind", "")).strip().upper()
+    if kind not in INVARIANT_KINDS:
+        raise ValueError(f"Corrupt invariant {pid!r} (invalid kind {raw.get('kind')!r}) in {path}")
+    auth = str(raw.get("authority", "human")).strip().lower()
+    if auth not in INVARIANT_AUTHORITIES:
+        raise ValueError(f"Corrupt invariant {pid!r} (invalid authority {raw.get('authority')!r}) in {path}")
+    scope = str(raw.get("scope", "global")).strip()
+    if not _INVARIANT_SCOPE_RE.match(scope):
+        raise ValueError(f"Corrupt invariant {pid!r} (invalid scope {raw.get('scope')!r}) in {path}")
+    active = raw.get("active", True)
+    if not isinstance(active, bool):
+        raise ValueError(f"Corrupt invariant {pid!r} (invalid active {active!r}) in {path}")
+    norm = dict(raw)
+    norm["id"] = pid.strip()
+    norm["kind"] = kind
+    norm["rule"] = rule.strip()
+    norm["scope"] = scope
+    norm["authority"] = auth
+    norm["active"] = active
+    return norm
+
+
 def load_ledger(path: str | Path) -> dict[str, Any]:
     p = Path(os.path.expanduser(str(path)))
     if not p.is_file():
@@ -196,6 +240,10 @@ def load_ledger(path: str | Path) -> dict[str, Any]:
     if not isinstance(raw_entries, list):
         raise ValueError(f"Corrupt ledger entries list: {p}")
     data["entries"] = [_validate_entry(e, i, p) for i, e in enumerate(raw_entries)]
+    raw_invs = data.get("invariants", [])
+    if not isinstance(raw_invs, list):
+        raise ValueError(f"Corrupt ledger invariants list: {p}")
+    data["invariants"] = [_validate_invariant(inv, i, p) for i, inv in enumerate(raw_invs)]
     return data
 
 
@@ -483,8 +531,151 @@ def refute_entry(
         return target, invalidated
 
 
+def add_invariant(
+    path: str | Path,
+    *,
+    kind: str,
+    rule: str,
+    scope: str = "global",
+    authority: str = "agent",
+    reason: str = "",
+    invariant_id: str | None = None,
+) -> dict[str, Any]:
+    """Pin or update a durable NEVER/MUST invariant in `.ai/ledger.json` (data-driven, atomic, secret-redacted)."""
+    kind_u = str(kind or "").strip().upper()
+    if kind_u not in INVARIANT_KINDS:
+        raise ValueError(f"Invalid invariant kind {kind!r}; expected one of {', '.join(INVARIANT_KINDS)}")
+    auth_l = str(authority or "human").strip().lower()
+    if auth_l not in INVARIANT_AUTHORITIES:
+        raise ValueError(f"Invalid authority {authority!r}; expected one of {', '.join(INVARIANT_AUTHORITIES)}")
+    clean_scope = str(scope or "global").strip()
+    if not _INVARIANT_SCOPE_RE.match(clean_scope):
+        raise ValueError(f"Invalid invariant scope {scope!r}: use 1-64 chars of [A-Za-z0-9_.:/-].")
+    clean_rule = redact_text(_WS_RE.sub(" ", str(rule or "").strip()))
+    if len(clean_rule) < _MIN_INVARIANT_CHARS:
+        raise ValueError(f"Invariant rule too short (min {_MIN_INVARIANT_CHARS} chars).")
+    clean_reason = redact_text(_WS_RE.sub(" ", str(reason or "").strip()))
+
+    with _ledger_lock(path):
+        data = load_ledger(path)
+        invs: list[dict[str, Any]] = data.setdefault("invariants", [])
+        pid = (invariant_id or "").strip() or _invariant_id(kind_u, clean_rule)
+        now = _now_utc()
+        existing = next(
+            (
+                x
+                for x in invs
+                if x.get("id") == pid
+                or (
+                    x.get("kind") == kind_u
+                    and _normalize_claim(str(x.get("rule") or "")) == _normalize_claim(clean_rule)
+                )
+            ),
+            None,
+        )
+        if existing is not None:
+            existing["kind"] = kind_u
+            existing["rule"] = clean_rule
+            existing["scope"] = clean_scope
+            existing["authority"] = auth_l
+            existing["active"] = True
+            if clean_reason:
+                existing["reason"] = clean_reason
+            existing["updated_utc"] = now
+            target = existing
+        else:
+            target = {
+                "id": pid,
+                "kind": kind_u,
+                "rule": clean_rule,
+                "scope": clean_scope,
+                "authority": auth_l,
+                "active": True,
+                "created_utc": now,
+                "updated_utc": now,
+            }
+            if clean_reason:
+                target["reason"] = clean_reason
+            invs.append(target)
+        _save_ledger_unlocked(path, data)
+        return dict(target)
+
+
+def list_invariants(
+    path: str | Path,
+    *,
+    active_only: bool = True,
+    scope: str | None = None,
+    include_global: bool = True,
+    kind: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return pinned invariants sorted by authority (human first), kind (NEVER before MUST), then recency."""
+    data = load_ledger(path)
+    invs = list(data.get("invariants") or [])
+    if active_only:
+        invs = [x for x in invs if x.get("active", True)]
+    if scope is not None:
+        sc = scope.strip()
+        if sc:
+            allowed = ("global", sc) if include_global else (sc,)
+            invs = [x for x in invs if x.get("scope") in allowed]
+    if kind is not None:
+        ku = kind.strip().upper()
+        if ku not in INVARIANT_KINDS:
+            raise ValueError(f"Invalid invariant kind {kind!r}; expected one of {', '.join(INVARIANT_KINDS)}")
+        invs = [x for x in invs if x.get("kind") == ku]
+    invs.sort(key=lambda x: str(x.get("updated_utc") or ""), reverse=True)
+    invs.sort(
+        key=lambda x: (
+            _INVARIANT_AUTH_RANK.get(str(x.get("authority") or "agent"), 9),
+            _INVARIANT_KIND_RANK.get(str(x.get("kind") or "MUST"), 9),
+        )
+    )
+    return invs
+
+
+def remove_invariant(
+    path: str | Path,
+    *,
+    invariant_id: str,
+    disable_only: bool = False,
+) -> bool:
+    """Remove or soft-disable a pinned invariant by ID."""
+    target_id = str(invariant_id or "").strip()
+    if not target_id:
+        raise ValueError("Invariant ID is required.")
+    p = Path(os.path.expanduser(str(path)))
+    if not p.is_file():
+        return False
+    with _ledger_lock(path):
+        data = load_ledger(path)
+        invs: list[dict[str, Any]] = data.get("invariants") or []
+        idx = next((i for i, x in enumerate(invs) if x.get("id") == target_id), None)
+        if idx is None:
+            return False
+        if disable_only:
+            invs[idx]["active"] = False
+            invs[idx]["updated_utc"] = _now_utc()
+        else:
+            del invs[idx]
+        _save_ledger_unlocked(path, data)
+        return True
+
+
 def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
-    counts = {"proven": 0, "tested": 0, "verified": 0, "observed": 0, "synthetic": 0, "refuted": 0, "invalidated": 0}
+    counts = {
+        "pins": 0,
+        "proven": 0,
+        "tested": 0,
+        "verified": 0,
+        "observed": 0,
+        "synthetic": 0,
+        "refuted": 0,
+        "invalidated": 0,
+    }
+    for inv in data.get("invariants") or []:
+        if inv.get("active", True):
+            counts["pins"] += 1
     for e in data.get("entries") or []:
         st = str(e.get("status") or "ACTIVE").upper()
         if st == "REFUTED":
@@ -506,10 +697,18 @@ def format_rollover_index(
     max_facts: int = 12,
     scope: str | None = None,
 ) -> str:
-    """Emit a 1-line lazy rollover index plus pinned PROVEN/TESTED/REFUTED entries."""
+    """Emit a 1-line lazy rollover index plus pinned invariants and PROVEN/TESTED/REFUTED entries."""
     p = Path(os.path.expanduser(str(path)))
     data = load_ledger(p)
     entries: list[dict[str, Any]] = data.get("entries") or []
+    active_invs = [x for x in (data.get("invariants") or []) if x.get("active", True)]
+    active_invs.sort(key=lambda x: str(x.get("updated_utc") or ""), reverse=True)
+    active_invs.sort(
+        key=lambda x: (
+            _INVARIANT_AUTH_RANK.get(str(x.get("authority") or "agent"), 9),
+            _INVARIANT_KIND_RANK.get(str(x.get("kind") or "MUST"), 9),
+        )
+    )
     scope_part = ""
     if scope is not None:
         scope_l = scope.strip().lower()
@@ -517,11 +716,12 @@ def format_rollover_index(
             raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(SCOPES)}")
         entries = [e for e in entries if e.get("scope", DEFAULT_SCOPE) == scope_l]
         scope_part = f" scope={scope_l}"
-    counts = ledger_counts({"entries": entries})
+    counts = ledger_counts({"entries": entries, "invariants": active_invs})
     name = str(data.get("name") or p.stem or "default")
+    pin_part = f" pins={counts['pins']}" if counts["pins"] else ""
     syn_part = f" synthetic={counts['synthetic']}" if counts["synthetic"] else ""
     hdr = (
-        f"[ledger:{name}{scope_part} proven={counts['proven']} tested={counts['tested']} "
+        f"[ledger:{name}{scope_part}{pin_part} proven={counts['proven']} tested={counts['tested']} "
         f"verified={counts['verified']} observed={counts['observed']}{syn_part} "
         f"refuted={counts['refuted']} invalidated={counts['invalidated']} file={p}]"
     )
@@ -544,6 +744,12 @@ def format_rollover_index(
     recent_other = other_active[:budget_other]
 
     lines = [hdr]
+    if active_invs:
+        lines.append("\n### Pinned Invariants (NEVER / MUST)")
+        for inv in active_invs:
+            sc_tag = f" ({inv['scope']})" if inv.get("scope") and inv["scope"] != "global" else ""
+            rsn = f" — {inv['reason']}" if inv.get("reason") else ""
+            lines.append(f"- `{inv['id']}` **[{inv['kind']}:{inv['authority']}]**{sc_tag} {inv['rule']}{rsn}")
     if pinned_active:
         lines.append("\n### Pinned Grounded Facts (PROVEN / TESTED)")
         for e in pinned_active:

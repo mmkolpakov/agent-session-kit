@@ -21,7 +21,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
+import subprocess
 import tempfile
 import time
 import unicodedata
@@ -33,8 +35,13 @@ from .redact import redact_text
 AUDIT_SCHEMA_VERSION = 1
 DEFAULT_AUDITS_REL = ".ai/audits.json"
 AUDIT_TIERS = (1, 2, 3)
-AUDIT_VERDICTS = ("PASS", "FAIL", "DEFER")
+AUDIT_VERDICTS = ("PASS", "FAIL", "DEFER", "UNVERIFIED")
+DEFAULT_ORACLE_TIMEOUT_S = 120
+MAX_ORACLE_TIMEOUT_S = 3600
+MAX_COVERAGE_AXES = 24
 _NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\Z")
+_AXIS_RE = re.compile(r"\A[A-Za-z0-9_.:/-]{1,48}\Z")
+_DIGEST_RE = re.compile(r"\A(?:sha256:)?[0-9a-fA-F]{16,128}\Z")
 _GLOB_CHARS = ("*", "?", "[")
 
 DEFAULT_EXCLUDE_DIRS = frozenset({".git", ".ai", "__pycache__", "node_modules", ".venv", "venv"})
@@ -328,8 +335,11 @@ def _compute_receipt_id(
     inputs: list[str],
     excludes: list[str],
     file_hashes: dict[str, str],
+    coverage: list[str] | None = None,
+    oracle_digest: str = "",
+    oracle_exit: int | None = None,
 ) -> str:
-    canonical = {
+    canonical: dict[str, Any] = {
         "name": name,
         "tier": tier,
         "verdict": verdict,
@@ -337,6 +347,10 @@ def _compute_receipt_id(
         "excludes": sorted(excludes),
         "files": [[k, file_hashes[k]] for k in sorted(file_hashes)],
     }
+    if coverage:
+        canonical["coverage"] = sorted(coverage)
+    if oracle_digest or oracle_exit is not None:
+        canonical["oracle"] = {"exit_code": oracle_exit, "digest": oracle_digest}
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return "a_" + hashlib.sha256(raw).hexdigest()[:16]
 
@@ -413,6 +427,82 @@ def resolve_audits_path(root: str | Path, audits_path: str | Path | None = None)
     return root_p, ap
 
 
+def _normalize_coverage(raw: list[str] | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        for part in str(item or "").split(","):
+            tok = part.strip().lower()
+            if not tok:
+                continue
+            if not _AXIS_RE.match(tok):
+                raise ValueError(f"Invalid coverage axis {tok!r}: use 1-48 chars of [A-Za-z0-9_.:/-].")
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    if len(out) > MAX_COVERAGE_AXES:
+        raise ValueError(f"Too many coverage axes ({len(out)} > {MAX_COVERAGE_AXES}).")
+    out.sort()
+    return out
+
+
+def _run_oracle_command(cmd: str, root_p: Path, *, timeout_s: int = DEFAULT_ORACLE_TIMEOUT_S) -> dict[str, Any]:
+    """Execute a deterministic oracle command safely without shell=True and hash its output."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or not (1 <= timeout_s <= MAX_ORACLE_TIMEOUT_S):
+        raise ValueError(f"Invalid oracle_timeout_s {timeout_s!r}: expected int in [1, {MAX_ORACLE_TIMEOUT_S}].")
+    clean_cmd = str(cmd or "").strip()
+    if not clean_cmd:
+        raise ValueError("--run-oracle requires a non-empty command.")
+    try:
+        argv = shlex.split(clean_cmd)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --run-oracle command quoting: {exc}") from None
+    if not argv:
+        raise ValueError("--run-oracle command parsed to empty argv.")
+    t0 = time.monotonic()
+    timed_out = False
+    error_note = ""
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(root_p),
+            shell=False,
+            capture_output=True,
+            timeout=timeout_s,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        rc = int(proc.returncode)
+        out_s = (proc.stdout or b"").decode("utf-8", errors="replace")
+        err_s = (proc.stderr or b"").decode("utf-8", errors="replace")
+        combined = f"{out_s}\n---STDERR---\n{err_s}"
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        rc = 124
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        combined = f"{out_s}\n---STDERR---\n{err_s}\n[TIMEOUT after {timeout_s}s]"
+    except OSError as exc:
+        rc = 127
+        error_note = str(exc)
+        combined = f"[EXEC_ERROR: {exc}]"
+    duration_ms = max(0, int((time.monotonic() - t0) * 1000))
+    digest = hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()
+    res: dict[str, Any] = {
+        "cmd": redact_text(clean_cmd),
+        "exit_code": rc,
+        "digest": digest,
+        "duration_ms": duration_ms,
+        "executed": True,
+        "timed_out": timed_out,
+    }
+    if error_note:
+        res["error"] = redact_text(error_note)
+    return res
+
+
 def record_audit(
     name: str,
     inputs: list[str],
@@ -424,8 +514,20 @@ def record_audit(
     excludes: list[str] | None = None,
     note: str = "",
     anchor: str = "",
+    oracle_cmd: str = "",
+    run_oracle: bool = False,
+    oracle_timeout_s: int = DEFAULT_ORACLE_TIMEOUT_S,
+    oracle_exit: int | None = None,
+    oracle_digest: str = "",
+    coverage: list[str] | None = None,
+    require_oracle: bool = True,
 ) -> dict[str, Any]:
-    """Record a content-addressed audit receipt over explicit files and/or relative globs."""
+    """Record a content-addressed, oracle-bound audit receipt over explicit files and/or relative globs.
+
+    Fail-closed policy: requesting `verdict="PASS"` when `require_oracle=True` (default) without verified
+    oracle proof (`exit_code == 0` with `--run-oracle` or `--oracle-cmd`/`--oracle-digest`) automatically
+    downgrades the stored verdict to `UNVERIFIED`.
+    """
     clean_name = _validate_name(name)
     clean_tier = _validate_tier(tier)
     clean_verdict = _validate_verdict(verdict)
@@ -433,6 +535,7 @@ def record_audit(
         raise ValueError("At least one input file or glob pattern is required.")
     norm_inputs = sorted(dict.fromkeys(_normalize_pattern(x) for x in inputs))
     norm_excludes = sorted(dict.fromkeys(_normalize_pattern(x) for x in (excludes or [])))
+    norm_coverage = _normalize_coverage(coverage)
 
     root_p, store_p = resolve_audits_path(root, audits_path)
     matched, empty_inputs, _glob_matched, _literals = _expand_inputs(root_p, norm_inputs, norm_excludes)
@@ -453,6 +556,45 @@ def record_audit(
         file_hashes[rel] = digest
         stat_cache[rel] = {"size": size, "mtime_ns": mtime_ns}
 
+    oracle_info: dict[str, Any] | None = None
+    if run_oracle:
+        oracle_info = _run_oracle_command(oracle_cmd, root_p, timeout_s=oracle_timeout_s)
+    elif oracle_cmd.strip() or oracle_digest.strip() or oracle_exit is not None:
+        if oracle_exit is not None and (isinstance(oracle_exit, bool) or not isinstance(oracle_exit, int)):
+            raise ValueError(f"Invalid oracle_exit {oracle_exit!r}: expected integer.")
+        oracle_info = {
+            "cmd": redact_text(" ".join(oracle_cmd.split())),
+            "exit_code": oracle_exit,
+            "digest": redact_text(oracle_digest.strip()),
+            "executed": False,
+        }
+
+    requested_verdict = clean_verdict
+    unverified_reason = ""
+    if oracle_info is not None and oracle_info.get("exit_code") not in (None, 0):
+        # A failing oracle can never produce PASS or UNVERIFIED.
+        clean_verdict = "FAIL"
+
+    has_executed_proof = bool(
+        oracle_info is not None
+        and oracle_info.get("executed") is True
+        and oracle_info.get("exit_code") == 0
+        and oracle_info.get("digest")
+    )
+    declared_digest = str((oracle_info or {}).get("digest") or "").strip()
+    has_declared_proof = bool(
+        oracle_info is not None
+        and oracle_info.get("executed") is False
+        and oracle_info.get("exit_code") == 0
+        and oracle_info.get("cmd")
+        and _DIGEST_RE.match(declared_digest)
+    )
+    has_oracle_proof = has_executed_proof or has_declared_proof
+    oracle_proof_mode = "executed" if has_executed_proof else ("declared" if has_declared_proof else "none")
+    if clean_verdict == "PASS" and require_oracle and not has_oracle_proof:
+        clean_verdict = "UNVERIFIED"
+        unverified_reason = "missing_oracle_digest" if (oracle_info is not None and oracle_info.get("exit_code") == 0) else "missing_oracle_proof"
+
     receipt_id = _compute_receipt_id(
         name=clean_name,
         tier=clean_tier,
@@ -460,12 +602,17 @@ def record_audit(
         inputs=norm_inputs,
         excludes=norm_excludes,
         file_hashes=file_hashes,
+        coverage=norm_coverage,
+        oracle_digest=str((oracle_info or {}).get("digest") or ""),
+        oracle_exit=(oracle_info or {}).get("exit_code"),
     )
     receipt: dict[str, Any] = {
         "receipt_id": receipt_id,
         "name": clean_name,
         "tier": clean_tier,
         "verdict": clean_verdict,
+        "oracle_verified": has_oracle_proof,
+        "oracle_proof_mode": oracle_proof_mode,
         "inputs": norm_inputs,
         "excludes": norm_excludes,
         "files": file_hashes,
@@ -474,6 +621,13 @@ def record_audit(
         "anchor": " ".join(str(anchor or "").split())[:80],
         "recorded_utc": _now_utc(),
     }
+    if oracle_info is not None:
+        receipt["oracle"] = oracle_info
+    if norm_coverage:
+        receipt["coverage"] = norm_coverage
+    if unverified_reason:
+        receipt["requested_verdict"] = requested_verdict
+        receipt["unverified_reason"] = unverified_reason
 
     with _audits_lock(store_p):
         data = load_audits(store_p)
@@ -688,6 +842,9 @@ def _check_single_receipt(
         "file_count": len(recorded_files),
         "note": str(receipt.get("note") or ""),
         "anchor": str(receipt.get("anchor") or ""),
+        "oracle_verified": bool(receipt.get("oracle_verified", False)),
+        "oracle": receipt.get("oracle"),
+        "coverage": list(receipt.get("coverage") or []),
     }
 
 
@@ -744,6 +901,11 @@ def format_audit_report(results: list[dict[str, Any]]) -> str:
         rid = r.get("receipt_id", "")
         header = f"[{status:9s}] T{tier} {r['name']} ({verdict}, {r['file_count']} files, id={rid})"
         details: list[str] = []
+        if r.get("coverage"):
+            details.append("cov=" + ",".join(r["coverage"][:6]))
+        oracle = r.get("oracle")
+        if isinstance(oracle, dict) and oracle.get("exit_code") is not None:
+            details.append(f"oracle=exit:{oracle['exit_code']}")
         if r.get("changed"):
             details.append("changed=" + ",".join(r["changed"][:4]) + (f"+{len(r['changed'])-4}" if len(r["changed"]) > 4 else ""))
         if r.get("missing"):
@@ -787,10 +949,12 @@ def format_hook_audit_hint(
             sev = 0
         elif vd == "FAIL":
             sev = 1
-        elif vd == "DEFER":
+        elif vd == "UNVERIFIED":
             sev = 2
-        else:
+        elif vd == "DEFER":
             sev = 3
+        else:
+            sev = 4
         flagged.append((sev, -tier, r))
 
     if not flagged:

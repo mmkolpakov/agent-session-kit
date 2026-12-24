@@ -23,14 +23,43 @@ import time
 from pathlib import Path
 from typing import Any, TextIO
 
-from .audit import format_hook_audit_hint
-from .ledger import format_rollover_index
+from .audit import check_audits, format_hook_audit_hint
+from .ledger import format_rollover_index, list_invariants, load_ledger
 from .notice import DEFAULT_NOTICES_PATH, list_notices
 
 SUPPORTED_HOOK_AGENTS = ("claude", "codex")
 HOOK_EVENT = "UserPromptSubmit"
 MAX_STDIN_BYTES = 65536
-DEFAULT_MAX_CHARS = 420
+
+
+def _parse_hook_max_chars(raw: str | None, default: int = 640, lo: int = 80, hi: int = 4000) -> int:
+    try:
+        val = int((raw or "").strip())
+    except ValueError:
+        return default
+    return max(lo, min(val, hi))
+
+
+DEFAULT_MAX_CHARS = 640
+DEFAULT_BRIEF_MAX_CHARS = 1600
+DEFAULT_HOOK_BUDGETS: dict[str, Any] = {
+    "pins_ratio": 0.55,
+    "audit_max": 150,
+    "ledger_max": 160,
+    "notices_limit": 2,
+}
+
+
+def _effective_hook_max_chars(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(20, int(explicit))
+    return _parse_hook_max_chars(os.environ.get("ASKIT_HOOK_MAX_CHARS"), default=DEFAULT_MAX_CHARS)
+
+
+def _effective_brief_max_chars(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(0, int(explicit))
+    return _parse_hook_max_chars(os.environ.get("ASKIT_BRIEF_MAX_CHARS"), default=DEFAULT_BRIEF_MAX_CHARS, lo=200, hi=12000)
 
 
 def _collapse_ws(text: str) -> str:
@@ -92,21 +121,56 @@ def _read_notices_hint(notices_path: str | Path | None = None, *, limit: int = 2
     return ("notices: " + "; ".join(chunks)) if chunks else ""
 
 
-def _read_ledger_hint(cwd: str | Path | None, ledger_path: str | Path | None = None) -> str:
+def _resolve_ledger_path(cwd: str | Path | None, ledger_path: str | Path | None = None) -> Path | None:
     if ledger_path:
-        lp = Path(os.path.expanduser(str(ledger_path)))
-    elif cwd:
-        lp = Path(os.path.expanduser(str(cwd))) / ".ai" / "ledger.json"
-    else:
+        return Path(os.path.expanduser(str(ledger_path)))
+    if cwd:
+        return Path(os.path.expanduser(str(cwd))) / ".ai" / "ledger.json"
+    return None
+
+
+def _read_pins_hint(
+    cwd: str | Path | None,
+    ledger_path: str | Path | None = None,
+    *,
+    max_chars: int = 280,
+) -> str:
+    lp = _resolve_ledger_path(cwd, ledger_path)
+    if lp is None or not lp.is_file():
         return ""
-    if not lp.is_file():
+    try:
+        invs = list_invariants(lp, active_only=True)
+    except Exception:
+        return ""
+    if not invs:
+        return ""
+    parts: list[str] = []
+    for inv in invs:
+        tok = f"[{inv['kind']}] {_collapse_ws(str(inv.get('rule') or ''))}"
+        cand = "pins: " + "; ".join(parts + [tok])
+        if len(cand) <= max_chars:
+            parts.append(tok)
+        elif not parts:
+            parts.append(_truncate(tok, max(24, max_chars - 6)))
+            break
+        else:
+            rem = len(invs) - len(parts)
+            if rem > 0 and len("pins: " + "; ".join(parts) + f" (+{rem})") <= max_chars:
+                return "pins: " + "; ".join(parts) + f" (+{rem})"
+            break
+    return ("pins: " + "; ".join(parts)) if parts else ""
+
+
+def _read_ledger_hint(cwd: str | Path | None, ledger_path: str | Path | None = None, *, max_chars: int = 160) -> str:
+    lp = _resolve_ledger_path(cwd, ledger_path)
+    if lp is None or not lp.is_file():
         return ""
     try:
         raw = format_rollover_index(lp)
     except Exception:
         return ""
     first_line = _collapse_ws(raw.splitlines()[0]) if raw.strip() else ""
-    return _truncate(first_line, 140)
+    return _truncate(first_line, max_chars)
 
 
 def build_prompt_hook_context(
@@ -116,43 +180,190 @@ def build_prompt_hook_context(
     notices_path: str | Path | None = None,
     roles_path: str | Path | None = None,
     audits_path: str | Path | None = None,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    max_chars: int | None = None,
+    budgets: dict[str, Any] | None = None,
 ) -> str:
-    """Build a single compact context line (or empty string if nothing is active).
+    """Build a single compact recency-anchored context line (or empty string if nothing is active).
 
-    Priority order inside `max_chars` (highest priority first so critical audit signals
+    Priority order inside `max_chars` (highest priority first so human invariants and audit alerts
     are never crowded out by informational notices):
-      1. Stale/failing content-addressed audits (`audit:STALE(...)` / `audit:FAIL(...)`)
-      2. Active workspace ledger header
-      3. Configured Bifrost role names
-      4. Active cross-session notices
+      1. Pinned active invariants (`pins: [NEVER] ...; [MUST] ...`)
+      2. Stale/failing/unverified content-addressed audits (`audit:STALE/FAIL/UNVERIFIED(...)`)
+      3. Active workspace ledger header
+      4. Configured Bifrost role names
+      5. Active cross-session notices
     """
+    eff_max = _effective_hook_max_chars(max_chars)
+    cfg = {**DEFAULT_HOOK_BUDGETS, **(budgets or {})}
     prefix = "[askit] "
-    audit_budget = max(0, min(130, max_chars - len(prefix)))
+    avail_total = max(0, eff_max - len(prefix))
+    pin_budget = max(0, min(int(avail_total * float(cfg["pins_ratio"])), avail_total))
+    audit_budget = max(0, min(int(cfg["audit_max"]), avail_total))
+    ledger_budget = max(24, min(int(cfg["ledger_max"]), avail_total))
+    pins_part = _read_pins_hint(cwd, ledger_path=ledger_path, max_chars=pin_budget) if pin_budget > 0 else ""
     audit_part = format_hook_audit_hint(cwd, audits_path=audits_path, max_chars=audit_budget) if audit_budget > 0 else ""
-    ledger_part = _read_ledger_hint(cwd, ledger_path=ledger_path)
+    ledger_part = _read_ledger_hint(cwd, ledger_path=ledger_path, max_chars=ledger_budget)
     roles_part = _read_roles_hint(roles_path=roles_path)
-    notices_part = _read_notices_hint(notices_path=notices_path, limit=2)
+    notices_part = _read_notices_hint(notices_path=notices_path, limit=int(cfg["notices_limit"]))
 
-    prioritized = [p for p in (audit_part, ledger_part, roles_part, notices_part) if p]
+    prioritized: list[tuple[str, str]] = [
+        (kind, seg)
+        for kind, seg in (
+            ("pins", pins_part),
+            ("audit", audit_part),
+            ("ledger", ledger_part),
+            ("roles", roles_part),
+            ("notices", notices_part),
+        )
+        if seg
+    ]
     if not prioritized:
         return ""
 
     kept: list[str] = []
-    for idx, seg in enumerate(prioritized):
+    for kind, seg in prioritized:
         cand = prefix + " | ".join(kept + [seg])
-        if len(cand) <= max_chars:
+        if len(cand) <= eff_max:
             kept.append(seg)
         elif not kept:
-            return _truncate(_collapse_ws(cand), max_chars)
+            return _truncate(_collapse_ws(cand), eff_max)
         else:
-            # Never truncate an audit token mid-word; allow trimming only lower-priority trailing segments.
-            if idx > 0 or not audit_part:
-                avail = max_chars - len(prefix + " | ".join(kept)) - 3
+            # Never slice audit tokens mid-word; allow trimming lower-priority trailing segments.
+            if kind != "audit":
+                avail = eff_max - len(prefix + " | ".join(kept)) - 3
                 if avail >= 24:
                     kept.append(_truncate(seg, avail))
             break
-    return _collapse_ws(prefix + " | ".join(kept))
+    return _truncate(_collapse_ws(prefix + " | ".join(kept)), eff_max)
+
+
+def build_subagent_brief(
+    cwd: str | Path = ".",
+    *,
+    ledger_path: str | Path | None = None,
+    audits_path: str | Path | None = None,
+    notices_path: str | Path | None = None,
+    scope: str | None = None,
+    include_global: bool = True,
+    max_chars: int | None = None,
+    fmt: str = "md",
+) -> str:
+    """Generate a compact, data-driven subagent inheritance brief from workspace ledger, audits, and notices.
+
+    Designed for mega-sessions across Antigravity, Codex, and Claude so spawned subagents inherit
+    pinned NEVER/MUST invariants, REFUTED negative memory, and current audit status without copying
+    a bloated parent transcript.
+    """
+    eff_max = _effective_brief_max_chars(max_chars)
+    lp = _resolve_ledger_path(cwd, ledger_path)
+    invs: list[dict[str, Any]] = []
+    refuted: list[dict[str, Any]] = []
+    grounded: list[dict[str, Any]] = []
+    if lp is not None and lp.is_file():
+        data = load_ledger(lp)
+        invs = list_invariants(lp, active_only=True, scope=scope, include_global=include_global)
+        entries = list(data.get("entries") or [])
+        refuted = [e for e in entries if e.get("status") == "REFUTED"]
+        refuted.sort(key=lambda e: str(e.get("updated_utc") or ""), reverse=True)
+        grounded = [e for e in entries if e.get("status") == "ACTIVE" and e.get("tier") in ("PROVEN", "TESTED")]
+        grounded.sort(key=lambda e: str(e.get("updated_utc") or ""), reverse=True)
+
+    audits_res: list[dict[str, Any]] = []
+    try:
+        audits_res = check_audits(root=cwd, audits_path=audits_path, fast_hook=False)
+    except Exception:
+        audits_res = []
+
+    notices: list[dict[str, Any]] = []
+    if notices_path is not None:
+        np = Path(os.path.expanduser(str(notices_path)))
+        if np.is_file():
+            try:
+                notices = list_notices(np, limit=3)
+            except Exception:
+                notices = []
+
+    fmt_l = (fmt or "md").strip().lower()
+    if fmt_l == "json":
+        payload: dict[str, Any] = {
+            "cwd": str(Path(os.path.expanduser(str(cwd))).resolve()),
+            "scope": scope or "global",
+            "invariants": invs,
+            "refuted": refuted[:8],
+            "audits": [
+                {
+                    "name": r["name"],
+                    "tier": r["tier"],
+                    "status": r["status"],
+                    "verdict": r["verdict"],
+                    "oracle_verified": r.get("oracle_verified", False),
+                    "coverage": r.get("coverage", []),
+                }
+                for r in audits_res
+            ],
+            "grounded": grounded[:6],
+            "notices": notices,
+        }
+        rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        if eff_max > 0 and len(rendered) > eff_max:
+            # Drop lowest-priority sections first so JSON always stays syntactically valid under max_chars.
+            for drop_key in ("notices", "grounded", "refuted"):
+                while payload[drop_key] and len(rendered) > eff_max:
+                    payload[drop_key].pop()
+                    rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+            if len(rendered) > eff_max:
+                rendered = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
+        return rendered
+
+    if not (invs or refuted or audits_res or grounded or notices):
+        return ""
+
+    sections: list[str] = []
+    header = "## Subagent Inheritance Brief (askit)" if fmt_l == "md" else "[askit brief]"
+    sections.append(header)
+
+    if invs:
+        lines = ["### Pinned Invariants (NEVER / MUST)" if fmt_l == "md" else "INVARIANTS:"]
+        for inv in invs:
+            sc_tag = f" ({inv['scope']})" if inv.get("scope") and inv["scope"] != "global" else ""
+            lines.append(f"- [{inv['kind']}:{inv['authority']}]{sc_tag} {inv['rule']}")
+        sections.append("\n".join(lines))
+
+    if audits_res:
+        lines = ["### Audit Receipts" if fmt_l == "md" else "AUDITS:"]
+        for r in audits_res:
+            cov = f" cov={','.join(r['coverage'])}" if r.get("coverage") else ""
+            lines.append(f"- [{r['status']}] T{r['tier']} {r['name']} ({r['verdict']}{cov})")
+        sections.append("\n".join(lines))
+
+    if refuted:
+        lines = ["### Negative Memory (REFUTED — Do Not Repeat)" if fmt_l == "md" else "REFUTED:"]
+        for e in refuted[:8]:
+            rsn = f" | reason: {e['reason']}" if e.get("reason") else ""
+            lines.append(f"- [{e['id']}] {e['claim']}{rsn}")
+        sections.append("\n".join(lines))
+
+    if grounded:
+        lines = ["### Grounded Facts (PROVEN / TESTED)" if fmt_l == "md" else "GROUNDED:"]
+        for e in grounded[:6]:
+            ev = f" ({e['evidence']})" if e.get("evidence") else ""
+            lines.append(f"- [{e['tier']}] {e['claim']}{ev}")
+        sections.append("\n".join(lines))
+
+    if notices:
+        lines = ["### Active Notices" if fmt_l == "md" else "NOTICES:"]
+        for n in notices:
+            badge = "UNTRUSTED-PEER" if n.get("authority") == "agent" else "HUMAN"
+            lines.append(f"- [{str(n.get('tag') or 'obs').upper()}:{badge}] {n.get('message', '')}")
+        sections.append("\n".join(lines))
+
+    # Drop lowest-priority trailing sections before resorting to character truncation.
+    while eff_max > 0 and len(sections) > 2 and len("\n\n".join(sections).strip()) > eff_max:
+        sections.pop()
+    out = "\n\n".join(sections).strip()
+    if eff_max > 0 and len(out) > eff_max:
+        out = _truncate(out, eff_max)
+    return out + "\n"
 
 
 def _extract_cwd_from_stdin(stdin_stream: TextIO, *, timeout_s: float = 0.2) -> str | None:
@@ -204,7 +415,7 @@ def run_prompt_hook(
     notices_path: str | None = None,
     roles_path: str | None = None,
     audits_path: str | None = None,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    max_chars: int | None = None,
     stdin_stream: TextIO | None = None,
     stdout_stream: TextIO | None = None,
 ) -> int:
