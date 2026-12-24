@@ -40,7 +40,6 @@ from .ledger import (
     WORLD_SCOPE,
     add_entry,
     format_rollover_index,
-    lint_world_grounding_leakage,
     load_ledger,
     refute_entry,
 )
@@ -160,8 +159,8 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
     )
     for w in blind_warnings:
         print(
-            f"Warning: possible candidate-specific leakage in blind world grounding: {w} "
-            "(keep world_grounding candidate-independent; pass --strict-blind to reject).",
+            f"Warning: structural plane-isolation issue in blind world grounding: {w} "
+            "(pass --strict-blind to reject).",
             file=sys.stderr,
         )
     if args.out == "-":
@@ -228,13 +227,17 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
             scope=args.scope,
             strict_blind=args.strict_blind,
         )
-        if entry.get("scope") == WORLD_SCOPE:
-            leaks = lint_world_grounding_leakage(str(entry.get("claim") or ""))
-            if leaks:
+        if entry.get("scope") == WORLD_SCOPE and not args.strict_blind:
+            if entry.get("oracle_hash"):
                 print(
-                    f"Warning: world_grounding entry {entry['id']} looks candidate-specific "
-                    f"({'; '.join(leaks)}); keep --scope world_grounding strictly candidate-independent "
-                    "for blind A/B reviews (pass --strict-blind to reject).",
+                    f"Warning: world_grounding entry {entry['id']} carries local --oracle-hash; "
+                    "candidate test runs belong in author_internal (pass --strict-blind to enforce).",
+                    file=sys.stderr,
+                )
+            elif not entry.get("evidence") and entry.get("status") != "REFUTED":
+                print(
+                    f"Warning: world_grounding entry {entry['id']} has no external --evidence provenance "
+                    "(pass --strict-blind to enforce).",
                     file=sys.stderr,
                 )
         if args.json:
@@ -515,7 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--grounding", default=None, help="Optional World / Audience Grounding Pack file to include (redacted + hashed).")
     p_ho.add_argument("--artifact", default=None, help="Optional target artifact file under review (redacted + hashed).")
     p_ho.add_argument("--notices", nargs="?", const=DEFAULT_NOTICES_PATH, default=None, help=f"Include shared cross-session notices (default path: {DEFAULT_NOTICES_PATH}).")
-    p_ho.add_argument("--strict-blind", action="store_true", help="Fail closed if --view blind detects candidate-specific phrasing in world grounding.")
+    p_ho.add_argument("--strict-blind", action="store_true", help="Fail closed if --view blind detects structural plane-isolation violations in world_grounding ledger.")
     p_ho.set_defaults(func=_cmd_handoff)
 
     p_led = sub.add_parser(
@@ -536,7 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_la.add_argument("--reason", default="", help="Why this claim was refuted.")
     p_la.add_argument("--oracle-hash", default="", help="Optional stderr/output hash for STUCK/dedup detection.")
     p_la.add_argument("--id", default=None, help="Optional explicit entry ID.")
-    p_la.add_argument("--strict-blind", action="store_true", help="Reject candidate-specific phrasing when --scope world_grounding is used.")
+    p_la.add_argument("--strict-blind", action="store_true", help="Enforce external --evidence and reject local --oracle-hash when --scope world_grounding is used.")
     p_la.add_argument("--json", action="store_true")
     p_la.set_defaults(func=_cmd_ledger)
 

@@ -1792,25 +1792,11 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             )
             self.assertEqual(rc_inst, 0)
 
-    def test_f4_world_grounding_leakage_linter_and_strict_blind(self) -> None:
+    def test_f4_structural_blind_isolation_and_redact_hardening(self) -> None:
+        import time
         from agent_session_kit.archive import build_handoff_markdown
-        from agent_session_kit.ledger import add_entry, lint_world_grounding_leakage
-
-        # 1) Candidate-independent domain specs & fenced code examples must NOT trigger false positives
-        self.assertEqual(
-            lint_world_grounding_leakage("WCAG AA requires 4.5:1 text contrast ratio on normal text."),
-            [],
-        )
-        self.assertEqual(
-            lint_world_grounding_leakage(
-                "Use standard checks:\n```text\nCycle 7 APCA PASS\n```\nEvaluate legibility objectively."
-            ),
-            [],
-        )
-
-        # 2) Candidate-specific cycle/verdict & author self-reference MUST trigger warnings
-        leaks = lint_world_grounding_leakage("Cycle 7 brass palette APCA PASS on our patch")
-        self.assertGreaterEqual(len(leaks), 2)
+        from agent_session_kit.ledger import add_entry, check_world_grounding_structure
+        from agent_session_kit.redact import PRE_COMMIT_HOOK_SCRIPT, SECRET_RULES, redact_text
 
         with tempfile.TemporaryDirectory() as tmp:
             ledger_p = os.path.join(tmp, "ledger.json")
@@ -1821,23 +1807,52 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             with open(artifact_p, "w", encoding="utf-8") as fh:
                 fh.write("# Draft\nCycle 7 brass palette APCA PASS\n")
 
-            # Strict-blind rejects candidate-specific claim on ledger add --scope world_grounding
+            # 1) Always blocks cross-plane depends_on (world_grounding -> author_internal)
+            auth_entry, _ = add_entry(
+                ledger_p,
+                claim="Local build passed unit tests",
+                tier="TESTED",
+                evidence="pytest exit 0",
+                scope="author_internal",
+            )
             with self.assertRaises(ValueError):
                 add_entry(
                     ledger_p,
-                    claim="Cycle 7 brass palette APCA PASS",
+                    claim="External spec claim tied to local author entry",
+                    tier="VERIFIED",
+                    evidence="https://example.org/spec",
+                    depends_on=[auth_entry["id"]],
+                    scope="world_grounding",
+                )
+
+            # 2) --strict-blind rejects local oracle_hash and missing external --evidence on world_grounding
+            with self.assertRaises(ValueError):
+                add_entry(
+                    ledger_p,
+                    claim="Candidate oracle result mistakenly put in world scope",
                     tier="TESTED",
                     evidence="apca.py exit 0",
+                    oracle_hash="sha256:deadbeef",
+                    scope="world_grounding",
+                    strict_blind=True,
+                )
+            with self.assertRaises(ValueError):
+                add_entry(
+                    ledger_p,
+                    claim="Unsourced world claim without external evidence",
+                    tier="VERIFIED",
+                    evidence="",
                     scope="world_grounding",
                     strict_blind=True,
                 )
 
-            # Non-strict still records (warn-only in CLI) and handoff --view blind surfaces warning
+            # 3) Non-strict records entry with oracle_hash; blind handoff warns & --strict-blind fails closed
             add_entry(
                 ledger_p,
-                claim="Cycle 7 brass palette APCA PASS",
+                claim="Legacy entry with local test hash",
                 tier="TESTED",
                 evidence="apca.py exit 0",
+                oracle_hash="sha256:cafe0001",
                 scope="world_grounding",
             )
             warnings: list[str] = []
@@ -1850,10 +1865,8 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 blind_warnings=warnings,
             )
             self.assertEqual(len(warnings), 1)
-            self.assertIn("Cycle 7", warnings[0])
+            self.assertIn("oracle_hash", warnings[0])
             self.assertIn("Target Artifact Under Review", md)
-
-            # Strict-blind fails closed on blind handoff when world_grounding leaks
             with self.assertRaises(ValueError):
                 build_handoff_markdown(
                     view="blind",
@@ -1863,17 +1876,17 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                     strict_blind=True,
                 )
 
-            # Clean world_grounding + artifact containing "Cycle 7 APCA PASS" passes --strict-blind
-            # (artifact under review is never linted as a grounding leak!)
+            # 4) Clean structural world_grounding (any language, zero keyword regexes) passes --strict-blind
             clean_ledger = os.path.join(tmp, "clean_ledger.json")
             add_entry(
                 clean_ledger,
-                claim="WCAG AA requires 4.5:1 contrast ratio on body text",
+                claim="WCAG AA requires 4.5:1 contrast ratio on body text (independent of Cycle 7)",
                 tier="VERIFIED",
                 evidence="https://www.w3.org/TR/WCAG21/",
                 scope="world_grounding",
                 strict_blind=True,
             )
+            self.assertEqual(check_world_grounding_structure([]), [])
             warnings2: list[str] = []
             build_handoff_markdown(
                 view="blind",
@@ -1884,6 +1897,14 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 blind_warnings=warnings2,
             )
             self.assertEqual(warnings2, [])
+
+        # 5) redact.py: bounded private_key stays fast on repeated unterminated BEGIN headers & hook matches SECRET_RULES
+        malformed = "-----BEGIN RSA PRIVATE KEY-----\nabc\n" * 200
+        t0 = time.monotonic()
+        self.assertEqual(redact_text(malformed), malformed)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        for name, _pat, _repl in SECRET_RULES:
+            self.assertIn(repr(name), PRE_COMMIT_HOOK_SCRIPT)
 
 
 if __name__ == "__main__":

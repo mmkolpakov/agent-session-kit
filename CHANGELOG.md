@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.7.3] - 2026-12-24
+
+- **Structural blind plane isolation (zero semantic regexes):** removed regex keyword blacklists from `ledger.py` / `archive.py` and replaced `--strict-blind` with structural invariants (`check_world_grounding_structure`): always forbids `world_grounding` entries from depending on `author_internal` entries, and under `--strict-blind` enforces external `--evidence` provenance and rejects local candidate `--oracle-hash` values.
+- **Hardened `redact.py`:** bounded `private_key` scanning to prevent quadratic worst-case backtracking on unterminated `BEGIN` headers and generated `PRE_COMMIT_HOOK_SCRIPT` directly from a single `_RAW_SECRET_RULES` table.
+
 ## [1.7.2] - 2026-12-24
 
 - **F4 (Blind A/B world-grounding leakage guard):** added `lint_world_grounding_leakage()` to warn on candidate-specific or cycle/verdict phrasing in `--scope world_grounding` ledger entries and `handoff --view blind` packs (ignoring code spans and never linting `--artifact`), plus `--strict-blind` on `ledger add` and `handoff` for fail-closed enforcement.

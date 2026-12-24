@@ -6,68 +6,80 @@ import os
 import re
 import stat
 
-SECRET_RULES: list[tuple[str, re.Pattern[str], str]] = [
+# Single source of truth for secret rules: (name, redact_pattern, replacement, optional_hook_pattern).
+# `hook_pattern` defaults to `redact_pattern`; private_key uses header-only detection in diffs so
+# single-line key additions are caught without multi-line diff context.
+_RAW_SECRET_RULES: list[tuple[str, str, str, str | None]] = [
     (
         "private_key",
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
+        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:(?!-----BEGIN )[\s\S]){0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----",
         "[REDACTED_PRIVATE_KEY]",
+        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----",
     ),
     (
         "jwt",
-        re.compile(
-            r"\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"
-        ),
+        r"\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b",
         "[REDACTED_JWT]",
+        None,
     ),
     (
         "url_credentials",
-        re.compile(r"(https?://)([^:\s/@]+):(?!\[REDACTED\])([^@\s/]+)@"),
+        r"(https?://)([^:\s/@]+):(?!\[REDACTED\])([^@\s/]+)@",
         r"\1\2:[REDACTED]@",
+        None,
     ),
     (
         "sk_key",
-        re.compile(r"\b(sk-[A-Za-z0-9_-]{16,})\b"),
+        r"\b(sk-[A-Za-z0-9_-]{16,})\b",
         "[REDACTED_SK]",
+        None,
     ),
     (
         "github_token",
-        re.compile(r"\b(gh[opsu]_[A-Za-z0-9_]{16,})\b"),
+        r"\b(gh[opsu]_[A-Za-z0-9_]{16,})\b",
         "[REDACTED_GH]",
+        None,
     ),
     (
         "google_api_key",
-        re.compile(r"\b(AIza[0-9A-Za-z_-]{20,})\b"),
+        r"\b(AIza[0-9A-Za-z_-]{20,})\b",
         "[REDACTED_GAPI]",
+        None,
     ),
     (
         "aws_access_key",
-        re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
+        r"\b(AKIA[0-9A-Z]{16})\b",
         "[REDACTED_AWS_KEY]",
+        None,
     ),
     (
         "slack_token",
-        re.compile(r"\b(xox[baprs]-[A-Za-z0-9-]{10,})\b"),
+        r"\b(xox[baprs]-[A-Za-z0-9-]{10,})\b",
         "[REDACTED_SLACK]",
+        None,
     ),
     (
         "provider_prefixed_key",
-        re.compile(r"\b((?:jet|qx)_[A-Za-z0-9_-]{12,})\b"),
+        r"\b((?:jet|qx)_[A-Za-z0-9_-]{12,})\b",
         "[REDACTED_PROVIDER_KEY]",
+        None,
     ),
     (
         "bearer_token",
-        re.compile(r"(?i)(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{20,})"),
+        r"(?i)(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{20,})",
         r"\1[REDACTED_TOKEN]",
+        None,
     ),
     (
         "env_secret_assignment",
-        re.compile(
-            r"(?i)\b([A-Z][A-Z0-9_]{1,40}_(?:API_KEY|ACCESS_KEY|SECRET_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|TOKEN|PASSWORD|SECRET)\s*[=:]\s*[\"']?)(?!\[REDACTED|<|\$\{?)([A-Za-z0-9._~+/=-]{12,})"
-        ),
+        r"(?i)\b([A-Z][A-Z0-9_]{1,40}_(?:API_KEY|ACCESS_KEY|SECRET_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|TOKEN|PASSWORD|SECRET)\s*[=:]\s*[\"']?)(?!\[REDACTED|<|\$\{?)([A-Za-z0-9._~+/=-]{12,})",
         r"\1[REDACTED]",
+        None,
     ),
+]
+
+SECRET_RULES: list[tuple[str, re.Pattern[str], str]] = [
+    (name, re.compile(pat), repl) for name, pat, repl, _hook_pat in _RAW_SECRET_RULES
 ]
 
 
@@ -88,52 +100,48 @@ def find_secrets(text: str) -> list[str]:
     return hits
 
 
-PRE_COMMIT_HOOK_SCRIPT = """#!/usr/bin/env python3
-\"\"\"Git pre-commit secret gate installed by agent-session-kit.\"\"\"
-
-import re
-import subprocess
-import sys
-
-PATTERNS = [
-    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("jwt", re.compile(r"\\beyJ[A-Za-z0-9_-]{12,}\\.eyJ[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}\\b")),
-    ("url_credentials", re.compile(r"https?://[^:\\s/@]+:(?!\\[REDACTED\\])[^@\\s/]+@")),
-    ("sk_key", re.compile(r"\\bsk-[A-Za-z0-9_-]{16,}\\b")),
-    ("github_token", re.compile(r"\\bgh[opsu]_[A-Za-z0-9_]{16,}\\b")),
-    ("google_api_key", re.compile(r"\\bAIza[0-9A-Za-z_-]{20,}\\b")),
-    ("aws_access_key", re.compile(r"\\bAKIA[0-9A-Z]{16}\\b")),
-    ("slack_token", re.compile(r"\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b")),
-    ("provider_prefixed_key", re.compile(r"\\b(?:jet|qx)_[A-Za-z0-9_-]{12,}\\b")),
-    ("bearer_token", re.compile(r"(?i)Bearer\\s+(?!\\[REDACTED)[A-Za-z0-9._~+/=-]{20,}")),
-    ("env_secret_assignment", re.compile(r"(?i)\\b[A-Z][A-Z0-9_]{1,40}_(?:API_KEY|ACCESS_KEY|SECRET_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|TOKEN|PASSWORD|SECRET)\\s*[=:]\\s*[\\\"']?(?!\\[REDACTED|<|\\$\\{?)[A-Za-z0-9._~+/=-]{12,}")),
-]
-
-diff = subprocess.run(
-    ["git", "diff", "--cached", "--unified=0"],
-    capture_output=True,
-    text=True,
-    errors="replace",
-    check=False,
-).stdout
-
-added_lines = [
-    line[1:]
-    for line in diff.splitlines()
-    if line.startswith("+") and not line.startswith("+++")
-]
-blob = "\\n".join(added_lines)
-
-hits = [name for name, pat in PATTERNS if pat.search(blob)]
-if hits:
-    sys.stderr.write(
-        "agent-session-kit pre-commit hook blocked commit: detected potential secrets ("
-        + ", ".join(hits)
-        + ").\\n"
+def render_pre_commit_hook_script() -> str:
+    """Generate the standalone Git pre-commit secret hook directly from `_RAW_SECRET_RULES`."""
+    pat_lines = [
+        f"    ({name!r}, re.compile({(hook_pat or pat)!r})),"
+        for name, pat, _repl, hook_pat in _RAW_SECRET_RULES
+    ]
+    patterns_block = "\n".join(pat_lines)
+    return (
+        '#!/usr/bin/env python3\n'
+        '"""Git pre-commit secret gate installed by agent-session-kit."""\n\n'
+        'import re\n'
+        'import subprocess\n'
+        'import sys\n\n'
+        'PATTERNS = [\n'
+        f'{patterns_block}\n'
+        ']\n\n'
+        'diff = subprocess.run(\n'
+        '    ["git", "diff", "--cached", "--unified=0"],\n'
+        '    capture_output=True,\n'
+        '    text=True,\n'
+        '    errors="replace",\n'
+        '    check=False,\n'
+        ').stdout\n\n'
+        'added_lines = [\n'
+        '    line[1:]\n'
+        '    for line in diff.splitlines()\n'
+        '    if line.startswith("+") and not line.startswith("+++")\n'
+        ']\n'
+        'blob = "\\n".join(added_lines)\n\n'
+        'hits = [name for name, pat in PATTERNS if pat.search(blob)]\n'
+        'if hits:\n'
+        '    sys.stderr.write(\n'
+        '        "agent-session-kit pre-commit hook blocked commit: detected potential secrets ("\n'
+        '        + ", ".join(hits)\n'
+        '        + ").\\n"\n'
+        '    )\n'
+        '    sys.exit(1)\n'
+        'sys.exit(0)\n'
     )
-    sys.exit(1)
-sys.exit(0)
-"""
+
+
+PRE_COMMIT_HOOK_SCRIPT = render_pre_commit_hook_script()
 
 
 def _resolve_git_hooks_dir(repo_dir: str) -> str:

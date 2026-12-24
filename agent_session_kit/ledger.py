@@ -39,48 +39,33 @@ WORLD_SCOPE = "world_grounding"
 
 _MIN_CLAIM_CHARS = 8
 _WS_RE = re.compile(r"\s+")
-_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_BLIND_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "cycle/candidate reference",
-        re.compile(r"\b(?:cycle\s+#?\d+|(?:candidate|variant|arm)\s+[ABab12])\b", re.IGNORECASE),
-    ),
-    (
-        "author self-reference",
-        re.compile(
-            r"\b(?:our|my)\s+(?:fix|patch|implementation|change|commit|pr|branch|refactor|build|palette|candidate|variant)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "candidate oracle verdict",
-        re.compile(
-            r"\b(?:apca|wcag|oracle|audit|e2e|playwright|unit\s+tests?|build|cycle\s+#?\d+|v\d+\.\d+(?:\.\d+)?)\b"
-            r"[^\n.;]{0,60}\b(?:pass|passed|fail|failed|green|red|winner|loser)\b",
-            re.IGNORECASE,
-        ),
-    ),
-)
 
 
-def lint_world_grounding_leakage(text: str) -> list[str]:
-    """Detect candidate-specific or author-internal phrasing in world_grounding text.
-
-    Strips fenced and inline code spans to avoid false positives on technical specs.
-    """
-    stripped = _FENCED_CODE_RE.sub(" ", text or "")
-    stripped = _INLINE_CODE_RE.sub(" ", stripped)
-    hits: list[str] = []
-    seen: set[str] = set()
-    for label, pattern in _BLIND_LEAK_RULES:
-        for m in pattern.finditer(stripped):
-            snippet = _WS_RE.sub(" ", m.group(0).strip())
-            key = f"{label}:{snippet.lower()}"
-            if key not in seen:
-                seen.add(key)
-                hits.append(f"{label}: {snippet!r}")
-    return hits
+def check_world_grounding_structure(entries: list[dict[str, Any]]) -> list[str]:
+    """Check structural plane-isolation invariants for ACTIVE world_grounding entries (zero regex)."""
+    by_id = {str(e.get("id") or ""): e for e in entries}
+    issues: list[str] = []
+    for e in entries:
+        if e.get("scope", DEFAULT_SCOPE) != WORLD_SCOPE or e.get("status") != "ACTIVE":
+            continue
+        eid = str(e.get("id") or "?")
+        if e.get("source") == SYNTHETIC_SOURCE:
+            issues.append(f"ledger:{eid} has source={SYNTHETIC_SOURCE!r} (not allowed in {WORLD_SCOPE})")
+        for dep in e.get("depends_on") or []:
+            parent = by_id.get(dep)
+            if parent is not None and parent.get("scope", DEFAULT_SCOPE) != WORLD_SCOPE:
+                issues.append(
+                    f"ledger:{eid} depends on {parent.get('scope', DEFAULT_SCOPE)!r} entry {dep!r} (cross-plane leak)"
+                )
+        if str(e.get("oracle_hash") or "").strip():
+            issues.append(
+                f"ledger:{eid} carries local oracle_hash (candidate test runs belong in {DEFAULT_SCOPE!r})"
+            )
+        if not str(e.get("evidence") or "").strip():
+            issues.append(
+                f"ledger:{eid} missing external --evidence provenance required for {WORLD_SCOPE!r}"
+            )
+    return issues
 
 
 def _now_utc() -> str:
@@ -319,16 +304,19 @@ def add_entry(
             f"source={SYNTHETIC_SOURCE!r} is capped at OBSERVED tier (got {tier_u}); "
             "verify with an oracle or human before promoting."
         )
-    if scope_l == WORLD_SCOPE and strict_blind:
-        leaks = lint_world_grounding_leakage(clean_claim)
-        if leaks:
-            raise ValueError(
-                "Refusing candidate-specific claim in scope='world_grounding' (--strict-blind): "
-                + "; ".join(leaks)
-            )
     clean_ev = redact_text(evidence.strip())
     clean_reason = redact_text(reason.strip())
     clean_hash = redact_text(oracle_hash.strip())
+    if scope_l == WORLD_SCOPE and strict_blind:
+        if clean_hash:
+            raise ValueError(
+                f"Refusing --oracle-hash in scope={WORLD_SCOPE!r} (--strict-blind): "
+                f"candidate test runs belong in scope={DEFAULT_SCOPE!r}."
+            )
+        if not clean_ev and not refuted:
+            raise ValueError(
+                f"scope={WORLD_SCOPE!r} under --strict-blind requires non-empty external --evidence provenance."
+            )
     if tier_u in ("PROVEN", "TESTED") and not clean_ev and not refuted:
         raise ValueError(f"Tier {tier_u} requires non-empty --evidence (command/path:line/hash).")
     if refuted and not (clean_reason or clean_ev):
@@ -364,6 +352,17 @@ def add_entry(
             raise ValueError(
                 f"Cannot record ACTIVE entry depending on REFUTED/INVALIDATED parents: {', '.join(bad_deps)}"
             )
+        if scope_l == WORLD_SCOPE and merged_deps:
+            by_id_cur = {str(e.get("id") or ""): e for e in entries}
+            cross_plane = [
+                f"{d}({by_id_cur[d].get('scope', DEFAULT_SCOPE)})"
+                for d in merged_deps
+                if d in by_id_cur and by_id_cur[d].get("scope", DEFAULT_SCOPE) != WORLD_SCOPE
+            ]
+            if cross_plane:
+                raise ValueError(
+                    f"Cannot record {WORLD_SCOPE!r} entry depending on non-world parents: {', '.join(cross_plane)}"
+                )
         if not refuted and existing is not None and existing.get("status") == "REFUTED":
             raise ValueError(
                 f"Refusing to silently reactivate REFUTED entry {existing['id']!r}; negative memory is sticky."

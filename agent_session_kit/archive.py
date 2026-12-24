@@ -421,8 +421,8 @@ def build_handoff_markdown(
             )
         from .ledger import (
             WORLD_SCOPE,
+            check_world_grounding_structure,
             format_rollover_index,
-            lint_world_grounding_leakage,
             load_ledger,
         )
 
@@ -431,16 +431,14 @@ def build_handoff_markdown(
         detected_leaks: list[str] = []
         if ledger_path:
             ldata = load_ledger(ledger_path)
+            all_entries = ldata.get("entries") or []
             world_active = [
-                e for e in (ldata.get("entries") or [])
+                e for e in all_entries
                 if e.get("scope") == WORLD_SCOPE and e.get("status") == "ACTIVE"
             ]
             if world_active:
                 has_world_ledger = True
-                for e in world_active:
-                    hits = lint_world_grounding_leakage(str(e.get("claim") or ""))
-                    if hits:
-                        detected_leaks.append(f"ledger:{e.get('id', '?')} ({'; '.join(hits)})")
+                detected_leaks.extend(check_world_grounding_structure(all_entries))
                 world_ledger_md = format_rollover_index(ledger_path, scope=WORLD_SCOPE).rstrip()
         if not grounding_path and not has_world_ledger:
             raise ValueError(
@@ -451,17 +449,14 @@ def build_handoff_markdown(
         g_doc: tuple[str, str, str] | None = None
         if grounding_path:
             g_doc = _read_redacted_doc(grounding_path)
-            g_hits = lint_world_grounding_leakage(g_doc[2])
-            if g_hits:
-                detected_leaks.append(f"grounding:{g_doc[0]} ({'; '.join(g_hits)})")
 
         if detected_leaks:
             if blind_warnings is not None:
                 blind_warnings.extend(detected_leaks)
             if strict_blind:
                 raise ValueError(
-                    "Blind handoff rejected (--strict-blind): candidate-specific leakage detected in "
-                    "world grounding (keep world_grounding strictly candidate-independent): "
+                    "Blind handoff rejected (--strict-blind): structural plane-isolation violation in "
+                    "world_grounding ledger: "
                     + "; ".join(detected_leaks)
                 )
 

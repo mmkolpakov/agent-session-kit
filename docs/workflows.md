@@ -47,7 +47,7 @@ askit handoff --view blind \
   --out -
 ```
 
-Keep `--scope world_grounding` entries strictly candidate-independent (domain standards, user constraints, external specs). Candidate-specific oracle results (for example, `"Cycle 7 palette APCA PASS"`) belong in `author_internal`; `ledger add --scope world_grounding` and `handoff --view blind` warn on candidate-specific phrasing by default and fail closed when `--strict-blind` is set.
+Keep `--scope world_grounding` entries structurally isolated from author-internal runs: `world_grounding` entries cannot depend on `author_internal` IDs, and `--strict-blind` enforces external `--evidence` provenance while rejecting local candidate `--oracle-hash` values (zero keyword regexes).
 
 ## Iteration loop tracking (`cycle`)
 
