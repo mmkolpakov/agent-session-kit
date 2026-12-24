@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, TextIO
 
+from .audit import format_hook_audit_hint
 from .ledger import format_rollover_index
 from .notice import DEFAULT_NOTICES_PATH, list_notices
 
@@ -114,23 +115,44 @@ def build_prompt_hook_context(
     ledger_path: str | Path | None = None,
     notices_path: str | Path | None = None,
     roles_path: str | Path | None = None,
+    audits_path: str | Path | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
 ) -> str:
-    """Build a single compact context line (or empty string if nothing is active)."""
-    parts: list[str] = []
+    """Build a single compact context line (or empty string if nothing is active).
+
+    Priority order inside `max_chars` (highest priority first so critical audit signals
+    are never crowded out by informational notices):
+      1. Stale/failing content-addressed audits (`audit:STALE(...)` / `audit:FAIL(...)`)
+      2. Active workspace ledger header
+      3. Configured Bifrost role names
+      4. Active cross-session notices
+    """
+    prefix = "[askit] "
+    audit_budget = max(0, min(130, max_chars - len(prefix)))
+    audit_part = format_hook_audit_hint(cwd, audits_path=audits_path, max_chars=audit_budget) if audit_budget > 0 else ""
     ledger_part = _read_ledger_hint(cwd, ledger_path=ledger_path)
-    if ledger_part:
-        parts.append(ledger_part)
-    notices_part = _read_notices_hint(notices_path=notices_path, limit=2)
-    if notices_part:
-        parts.append(notices_part)
     roles_part = _read_roles_hint(roles_path=roles_path)
-    if roles_part:
-        parts.append(roles_part)
-    if not parts:
+    notices_part = _read_notices_hint(notices_path=notices_path, limit=2)
+
+    prioritized = [p for p in (audit_part, ledger_part, roles_part, notices_part) if p]
+    if not prioritized:
         return ""
-    line = "[askit] " + " | ".join(parts)
-    return _truncate(_collapse_ws(line), max_chars)
+
+    kept: list[str] = []
+    for idx, seg in enumerate(prioritized):
+        cand = prefix + " | ".join(kept + [seg])
+        if len(cand) <= max_chars:
+            kept.append(seg)
+        elif not kept:
+            return _truncate(_collapse_ws(cand), max_chars)
+        else:
+            # Never truncate an audit token mid-word; allow trimming only lower-priority trailing segments.
+            if idx > 0 or not audit_part:
+                avail = max_chars - len(prefix + " | ".join(kept)) - 3
+                if avail >= 24:
+                    kept.append(_truncate(seg, avail))
+            break
+    return _collapse_ws(prefix + " | ".join(kept))
 
 
 def _extract_cwd_from_stdin(stdin_stream: TextIO, *, timeout_s: float = 0.2) -> str | None:
@@ -181,6 +203,7 @@ def run_prompt_hook(
     ledger_path: str | None = None,
     notices_path: str | None = None,
     roles_path: str | None = None,
+    audits_path: str | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
     stdin_stream: TextIO | None = None,
     stdout_stream: TextIO | None = None,
@@ -195,6 +218,7 @@ def run_prompt_hook(
             ledger_path=ledger_path,
             notices_path=notices_path,
             roles_path=roles_path,
+            audits_path=audits_path,
             max_chars=max_chars,
         )
         if not line:

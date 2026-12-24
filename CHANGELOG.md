@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.9.0] - 2026-12-24
+
+- **Content-addressed multi-file audit freshness tracker (`askit audit record|check|list|remove`):** added `agent_session_kit/audit.py` storing per-scope receipts in `.ai/audits.json` (`0600`, sidecar `.audits.json.lock`, atomic replace) with reproducible `receipt_id` over `(name, tier, verdict, inputs, excludes, files.sha256)`, pruned `os.walk` glob expansion, symlink & path-traversal rejection, empty-input vacuous-freshness guard, and full re-hash verification on `askit audit check [--strict]`.
+- **Priority `audit:STALE` / `audit:FAIL` indicator in `askit prompt-hook`:** bounded lock-free `stat()` + hash-confirm check (silent when all receipts are `FRESH`+`PASS`, ranked above informational notices inside the 420-char budget, timestamp-free for prompt-cache stability, and `UNCHECKED` fail-open on file/byte/deadline budgets).
+
 ## [1.8.0] - 2026-12-24
 
 - **Opt-in 1-line prompt hook (`askit prompt-hook` & `askit install-hooks`):** fast, fail-safe `UserPromptSubmit` hook (always exits `0`) that front-loads active `.ai/ledger.json` summary, active non-expired notices (keeping `[UNTRUSTED-PEER]` tags), and optional Bifrost role names (`~/.config/bifrost/roles.json` if present). `askit install-hooks` merges idempotently into `~/.claude/settings.json` and `~/.codex/hooks.json` while preserving existing hooks (e.g. `PreToolUse`), with timestamped `.bak` backups, `--check`, `--dry-run`, and `--uninstall`.

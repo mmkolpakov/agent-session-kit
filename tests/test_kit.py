@@ -2097,6 +2097,126 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             finally:
                 os.close(w_fd)
 
+    def test_content_addressed_audit_freshness_and_prompt_hook_priority(self) -> None:
+        from pathlib import Path
+        from agent_session_kit.audit import (
+            check_audits,
+            format_hook_audit_hint,
+            record_audit,
+            remove_audit,
+        )
+        from agent_session_kit.hooks import build_prompt_hook_context
+        from agent_session_kit.notice import post_notice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "paper_repo"
+            (root / "src").mkdir(parents=True)
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "paper.tex").write_text("Theorem 1 (H_S)\n", encoding="utf-8")
+            (root / "cover.md").write_text("See Theorem 1\n", encoding="utf-8")
+            (root / "src" / "sim.py").write_text("print(1)\n", encoding="utf-8")
+            (root / "node_modules" / "pkg" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+
+            # 1) Path traversal, absolute path, and vacuous empty glob must fail on record
+            with self.assertRaises(ValueError):
+                record_audit("bad1", ["../outside.txt"], root=root)
+            with self.assertRaises(ValueError):
+                record_audit("bad2", ["/etc/passwd"], root=root)
+            with self.assertRaises(ValueError):
+                record_audit("bad3", ["missing/*.tex"], root=root)
+
+            # 2) Record Tier 3 receipt; .ai/audits.json and node_modules excluded automatically (no self-invalidation)
+            rec1 = record_audit(
+                "blind-matrix",
+                ["paper.tex", "cover.md", "src/**/*.py"],
+                root=root,
+                tier=3,
+                verdict="PASS",
+                note="3-family blind matrix",
+            )
+            self.assertEqual(sorted(rec1["files"].keys()), ["cover.md", "paper.tex", "src/sim.py"])
+            self.assertTrue(rec1["receipt_id"].startswith("a_"))
+
+            # Re-recording after touch-only produces identical content-addressed receipt_id!
+            os.utime(root / "paper.tex", (1700000000, 1700000000))
+            res_touch = check_audits(root=root, fast_hook=True)
+            self.assertEqual(res_touch[0]["status"], "FRESH")  # hash-confirmed touch != STALE
+            rec2 = record_audit(
+                "blind-matrix",
+                ["paper.tex", "cover.md", "src/**/*.py"],
+                root=root,
+                tier=3,
+                verdict="PASS",
+            )
+            self.assertEqual(rec1["receipt_id"], rec2["receipt_id"])
+
+            # FRESH + PASS => silent in prompt-hook, CLI --strict exits 0
+            self.assertEqual(format_hook_audit_hint(root), "")
+            self.assertEqual(cli_main(["audit", "--root", str(root), "check", "--strict"]), 0)
+
+            # 3) Modify paper.tex + add new file matching glob -> STALE (CHANGED + NEW), CLI --strict exits 1
+            (root / "paper.tex").write_text("Theorem 1 (revised)\n", encoding="utf-8")
+            (root / "src" / "extra.py").write_text("print(2)\n", encoding="utf-8")
+            res_stale = check_audits(root=root, fast_hook=False)
+            self.assertEqual(res_stale[0]["status"], "STALE")
+            self.assertEqual(res_stale[0]["changed"], ["paper.tex"])
+            self.assertEqual(res_stale[0]["added"], ["src/extra.py"])
+            self.assertEqual(cli_main(["audit", "--root", str(root), "check", "--strict"]), 1)
+
+            # Prompt-hook surfaces audit:STALE BEFORE long notices even under tight max_chars
+            notices_p = Path(tmp) / "notices.json"
+            post_notice("Long informational notice " + "x" * 60, path=notices_p, tag="release", authority="agent")
+            ctx = build_prompt_hook_context(root, notices_path=notices_p, max_chars=120)
+            self.assertTrue(ctx.startswith("[askit] audit:STALE(blind-matrix:"))
+            self.assertIn("paper.tex", ctx)
+            self.assertLessEqual(len(ctx), 120)
+
+            # 4) FRESH + FAIL verdict still surfaces in prompt-hook (never silent on FAIL)
+            record_audit("code-gate", ["src/sim.py"], root=root, tier=2, verdict="FAIL")
+            hint_both = format_hook_audit_hint(root)
+            self.assertIn("audit:STALE(blind-matrix:", hint_both)
+            self.assertIn("audit:FAIL(code-gate)", hint_both)
+            self.assertEqual(cli_main(["audit", "--root", str(root), "check", "--name", "code-gate", "--strict"]), 1)
+
+            # 5) Byte budget exceeded in fast_hook -> UNCHECKED (never stalls hook)
+            (root / "src" / "sim.py").write_text("changed_bigger\n", encoding="utf-8")
+            res_cap = check_audits(root=root, name="code-gate", fast_hook=True, max_bytes=2)
+            self.assertEqual(res_cap[0]["status"], "UNCHECKED")
+
+            # 6) Delete explicit file -> MISSING -> STALE; remove receipt cleans up
+            (root / "cover.md").unlink()
+            res_miss = check_audits(root=root, name="blind-matrix", fast_hook=False)
+            self.assertEqual(res_miss[0]["status"], "STALE")
+            self.assertIn("cover.md", res_miss[0]["missing"])
+            self.assertTrue(remove_audit("code-gate", root=root))
+            self.assertFalse(remove_audit("code-gate", root=root))
+
+            # 7) Hardening regressions from blind review:
+            # - check --strict with zero receipts returns 1 (no vacuous pass)
+            empty_repo = Path(tmp) / "empty_repo"
+            empty_repo.mkdir()
+            self.assertEqual(cli_main(["audit", "--root", str(empty_repo), "check", "--strict"]), 1)
+
+            # - nested slash-free exclude ('vendor') prunes dir without descending into nested vendor/
+            (root / "src" / "vendor").mkdir(parents=True)
+            (root / "src" / "vendor" / "big.py").write_text("ignored\n", encoding="utf-8")
+            rec_ex = record_audit("no-vendor", ["src/**/*.py"], root=root, excludes=["vendor"])
+            self.assertNotIn("src/vendor/big.py", rec_ex["files"])
+
+            # - tiny max_chars NEVER slices mid-audit token and stays <= max_chars
+            tiny_hint = format_hook_audit_hint(root, max_chars=12)
+            self.assertEqual(tiny_hint, "audit:STALE")
+            self.assertEqual(format_hook_audit_hint(root, max_chars=5), "")
+            tiny_ctx = build_prompt_hook_context(root, max_chars=22)
+            self.assertLessEqual(len(tiny_ctx), 22)
+            self.assertIn("audit:STALE", tiny_ctx)
+
+            # - direct _open_contained_nofollow rejects absolute paths, '..', and NUL
+            from agent_session_kit.audit import _open_contained_nofollow
+            for bad_rel in ("/etc/passwd", "../outside", "a/../b", "a/\x00b", ""):
+                with self.assertRaises(ValueError):
+                    _open_contained_nofollow(root, bad_rel)
+
     def test_l3_measured_conversion_fidelity_all_16_pairs(self) -> None:
         from agent_session_kit.adapters import parse_session
         from agent_session_kit.convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS

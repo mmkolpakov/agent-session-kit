@@ -20,6 +20,15 @@ from .archive import (
     run_backup,
     search_archived_sessions,
 )
+from .audit import (
+    AUDIT_TIERS,
+    AUDIT_VERDICTS,
+    DEFAULT_AUDITS_REL,
+    check_audits,
+    format_audit_report,
+    record_audit,
+    remove_audit,
+)
 from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
 from .cycle import (
@@ -69,8 +78,69 @@ def _cmd_prompt_hook(args: argparse.Namespace) -> int:
         ledger_path=args.ledger,
         notices_path=args.notices,
         roles_path=args.roles,
+        audits_path=args.audits,
         max_chars=args.max_chars,
     )
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    cmd = args.audit_cmd
+    if cmd == "record":
+        raw_inputs: list[str] = []
+        for item in args.inputs or []:
+            for part in item.split(","):
+                if part.strip():
+                    raw_inputs.append(part.strip())
+        raw_excludes: list[str] = []
+        for item in args.exclude or []:
+            for part in item.split(","):
+                if part.strip():
+                    raw_excludes.append(part.strip())
+        rec = record_audit(
+            args.name,
+            raw_inputs,
+            root=args.root,
+            audits_path=args.file,
+            tier=args.tier,
+            verdict=args.verdict,
+            excludes=raw_excludes,
+            note=args.note,
+            anchor=args.anchor,
+        )
+        if args.json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Recorded T{rec['tier']} audit `{rec['name']}` ({rec['verdict']}, "
+                f"{len(rec['files'])} files, id={rec['receipt_id']})"
+            )
+        return 0
+
+    if cmd in ("check", "list"):
+        results = check_audits(
+            root=args.root,
+            audits_path=args.file,
+            name=getattr(args, "name", None),
+            fast_hook=False,
+        )
+        if args.json:
+            print(json.dumps(results, indent=2, ensure_ascii=False))
+        else:
+            print(format_audit_report(results))
+        if cmd == "check" and args.strict:
+            if not results or any(r["status"] != "FRESH" or r["verdict"] != "PASS" for r in results):
+                return 1
+        return 0
+
+    if cmd == "remove":
+        removed = remove_audit(args.name, root=args.root, audits_path=args.file)
+        if not removed:
+            print(f"Audit `{args.name}` not found.", file=sys.stderr)
+            return 1
+        print(f"Removed audit `{args.name}`.")
+        return 0
+
+    raise ValueError(f"Unknown audit subcommand: {cmd}")
 
 
 def _cmd_install_hooks(args: argparse.Namespace) -> int:
@@ -705,8 +775,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_ph.add_argument("--ledger", default=None, help="Explicit ledger JSON path (default: <cwd>/.ai/ledger.json if present).")
     p_ph.add_argument("--notices", default=None, help="Explicit notices JSON path (default: ASKIT_NOTICES_PATH).")
     p_ph.add_argument("--roles", default=None, help="Explicit Bifrost roles.json path (default: ~/.config/bifrost/roles.json if present).")
+    p_ph.add_argument("--audits", default=None, help=f"Explicit audits JSON path (default: <cwd>/{DEFAULT_AUDITS_REL} if present).")
     p_ph.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help=f"Max context characters (default: {DEFAULT_MAX_CHARS}).")
     p_ph.set_defaults(func=_cmd_prompt_hook)
+
+    p_au = sub.add_parser(
+        "audit",
+        help="L2: content-addressed multi-file audit freshness receipts (FRESH/STALE) for tiered review pools.",
+    )
+    p_au.add_argument("--root", default=".", help="Project root directory (default: current directory).")
+    p_au.add_argument("--file", default=None, help=f"Audits store JSON path (default: <root>/{DEFAULT_AUDITS_REL}).")
+    au_sub = p_au.add_subparsers(dest="audit_cmd", required=True)
+
+    p_ar = au_sub.add_parser("record", help="Record a content-addressed receipt over files/globs.")
+    p_ar.add_argument("name", help="Audit scope name (e.g. blind-matrix, code-audit).")
+    p_ar.add_argument(
+        "--inputs",
+        action="append",
+        required=True,
+        help="Relative file path or glob pattern (comma-separated or repeatable).",
+    )
+    p_ar.add_argument("--tier", type=int, choices=AUDIT_TIERS, default=3, help="Verification tier: 1 (deterministic), 2 (diff-scoped), 3 (frozen-RC matrix).")
+    p_ar.add_argument("--verdict", choices=AUDIT_VERDICTS, default="PASS")
+    p_ar.add_argument("--exclude", action="append", default=[], help="Extra relative exclude glob(s) (comma-separated or repeatable).")
+    p_ar.add_argument("--note", default="", help="Optional short summary note (secrets redacted).")
+    p_ar.add_argument("--anchor", default="", help="Optional provenance anchor (e.g. git tag or commit SHA).")
+    p_ar.add_argument("--json", action="store_true")
+    p_ar.set_defaults(func=_cmd_audit)
+
+    p_ac = au_sub.add_parser("check", help="Re-hash tracked inputs and report FRESH or STALE.")
+    p_ac.add_argument("--name", default=None, help="Check a single named audit receipt.")
+    p_ac.add_argument("--strict", action="store_true", help="Exit 1 if any receipt is STALE or verdict != PASS.")
+    p_ac.add_argument("--json", action="store_true")
+    p_ac.set_defaults(func=_cmd_audit)
+
+    p_al = au_sub.add_parser("list", help="Alias for `audit check` (human-readable freshness table).")
+    p_al.add_argument("--json", action="store_true")
+    p_al.set_defaults(func=_cmd_audit)
+
+    p_arm = au_sub.add_parser("remove", help="Remove a named audit receipt.")
+    p_arm.add_argument("name", help="Audit name to delete.")
+    p_arm.set_defaults(func=_cmd_audit)
 
     p_ih = sub.add_parser(
         "install-hooks",

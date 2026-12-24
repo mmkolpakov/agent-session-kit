@@ -95,6 +95,25 @@ Inspect recent human-turn volume and transcript sizes across local sessions:
 askit metrics --hours 24
 ```
 
+## Content-addressed audit freshness (`audit`)
+
+Track whether multi-file reviews or blind pools (Tier 1 / 2 / 3) are still fresh across coupled artifacts (for example, `.tex` + `supplement.tex` + `cover-letter.md` + source code):
+
+```bash
+# Record a frozen-RC Tier 3 blind matrix receipt
+askit audit record blind-matrix \
+  --tier 3 \
+  --verdict PASS \
+  --inputs "paper.tex,supplement.tex,cover-letter.md,src/**/*.py" \
+  --exclude "src/generated/**" \
+  --note "3-family blind matrix on RC1"
+
+# Re-hash all tracked files and fail if any receipt is STALE or non-PASS
+askit audit check --strict
+```
+
+When `askit prompt-hook` is wired into Claude Code or Codex CLI, it stays silent while all receipts are `FRESH` + `PASS`, and automatically surfaces `audit:STALE(blind-matrix: paper.tex)` (or `audit:FAIL(...)`) at top priority as soon as any coupled file changes, disappears, or appears under a tracked glob.
+
 ## Optional 1-line prompt hook (`prompt-hook` / `install-hooks`)
 
 Front-load one short reminder line (~420 chars max) on every `UserPromptSubmit` in Claude Code and/or Codex CLI: active workspace `.ai/ledger.json` summary, up to 2 active non-expired notices (preserving `[UNTRUSTED-PEER]` labels), and configured Bifrost role names (only if `~/.config/bifrost/roles.json` exists).
