@@ -444,3 +444,83 @@ def install_prompt_hooks(
         )
         results.append((a, status, msg))
     return results
+
+
+def _read_codex_enabled_mcps(cfg: Path) -> set[str]:
+    if not cfg.is_file():
+        return set()
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    try:
+        import tomllib  # Python 3.11+
+        raw = tomllib.loads(text)
+        ms = raw.get("mcp_servers")
+        if not isinstance(ms, dict):
+            return set()
+        return {
+            str(k)
+            for k, v in ms.items()
+            if isinstance(v, dict) and v.get("enabled", True) is not False and str(k) != "node_repl"
+        }
+    except Exception:
+        # Minimal Python 3.10 fallback
+        enabled: dict[str, bool] = {}
+        cur: str | None = None
+        for raw_ln in text.splitlines():
+            ln = raw_ln.strip()
+            if ln.startswith("[mcp_servers.") and ln.endswith("]") and ln.count(".") == 1:
+                cur = ln[len("[mcp_servers.") : -1].strip('"')
+                enabled.setdefault(cur, True)
+            elif ln.startswith("["):
+                cur = None
+            elif cur and ln.replace(" ", "") == "enabled=false":
+                enabled[cur] = False
+        return {k for k, on in enabled.items() if on and k != "node_repl"}
+
+
+def _read_json_enabled_mcps(cfg: Path) -> set[str]:
+    if not cfg.is_file():
+        return set()
+    try:
+        raw = json.loads(cfg.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return set()
+    ms = raw.get("mcpServers") if isinstance(raw, dict) else None
+    if not isinstance(ms, dict):
+        return set()
+    return {
+        str(k)
+        for k, v in ms.items()
+        if isinstance(v, dict) and v.get("disabled", False) is not True and v.get("enabled", True) is not False
+    }
+
+
+def collect_mcp_parity(home: str | Path | None = None) -> dict[str, Any]:
+    """Read-only cross-client MCP server parity snapshot (names only; never reads secrets)."""
+    h = Path(os.path.expanduser(str(home))).resolve() if home else Path.home().resolve()
+    candidates = {
+        "codex": (h / ".codex" / "config.toml", _read_codex_enabled_mcps),
+        "claude": (h / ".claude.json", _read_json_enabled_mcps),
+        "qwen": (h / ".qwen" / "settings.json", _read_json_enabled_mcps),
+        "antigravity": (h / ".gemini" / "antigravity" / "mcp_config.json", _read_json_enabled_mcps),
+    }
+    by_client: dict[str, list[str]] = {}
+    for client, (path, loader) in candidates.items():
+        if path.is_file():
+            by_client[client] = sorted(loader(path))
+    union: set[str] = set()
+    for srvs in by_client.values():
+        union.update(srvs)
+    missing_by_client: dict[str, list[str]] = {}
+    if len(by_client) >= 2:
+        for client, srvs in by_client.items():
+            miss = sorted(union - set(srvs))
+            if miss:
+                missing_by_client[client] = miss
+    return {
+        "clients": by_client,
+        "union": sorted(union),
+        "missing_by_client": missing_by_client,
+    }

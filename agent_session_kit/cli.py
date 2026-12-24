@@ -42,6 +42,7 @@ from .cycle import (
 from .hooks import (
     DEFAULT_MAX_CHARS,
     SUPPORTED_HOOK_AGENTS,
+    collect_mcp_parity,
     install_prompt_hooks,
     run_prompt_hook,
 )
@@ -546,6 +547,19 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             check=False,
         ).stdout.split()
         print(f"  - git remotes: {', '.join(remotes) if remotes else 'none (local only)'}")
+
+    parity = collect_mcp_parity()
+    if parity["clients"]:
+        print("\nCross-client MCP parity (configured enabled servers):")
+        for client, srvs in parity["clients"].items():
+            label = ", ".join(srvs) if srvs else "(none)"
+            print(f"  - {client:12s} ({len(srvs):2d}): {label}")
+        if parity["missing_by_client"]:
+            print("  Parity gaps (present in another detected client):")
+            for client, miss in parity["missing_by_client"].items():
+                print(f"    * {client} missing: {', '.join(miss)}")
+        elif len(parity["clients"]) >= 2:
+            print("  - parity: OK (all detected clients expose the same MCP servers)")
     return 0
 
 

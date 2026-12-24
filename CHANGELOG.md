@@ -2,6 +2,10 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.9.1] - 2026-12-24
+
+- **Cross-client MCP parity report in `askit doctor`:** added `collect_mcp_parity()` in `agent_session_kit/hooks.py` and surfaced configured enabled MCP servers and per-client parity gaps across detected Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`), Qwen Code, and Antigravity configs (server names only, zero secrets read).
+
 ## [1.9.0] - 2026-12-24
 
 - **Content-addressed multi-file audit freshness tracker (`askit audit record|check|list|remove`):** added `agent_session_kit/audit.py` storing per-scope receipts in `.ai/audits.json` (`0600`, sidecar `.audits.json.lock`, atomic replace) with reproducible `receipt_id` over `(name, tier, verdict, inputs, excludes, files.sha256)`, pruned `os.walk` glob expansion, symlink & path-traversal rejection, empty-input vacuous-freshness guard, and full re-hash verification on `askit audit check [--strict]`.

@@ -2217,6 +2217,35 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _open_contained_nofollow(root, bad_rel)
 
+    def test_collect_mcp_parity_reports_cross_client_gaps(self) -> None:
+        from pathlib import Path
+        from agent_session_kit.hooks import collect_mcp_parity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Path(tmp)
+            (h / ".codex").mkdir()
+            (h / ".codex" / "config.toml").write_text(
+                '[mcp_servers.codegraph]\ncommand = "codegraph"\n\n'
+                '[mcp_servers.exa]\nurl = "https://mcp.exa.ai/mcp"\n\n'
+                '[mcp_servers.disabled_srv]\ncommand = "x"\nenabled = false\n',
+                encoding="utf-8",
+            )
+            (h / ".claude.json").write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "codegraph": {"command": "codegraph"},
+                        "silverbullet": {"type": "http", "url": "https://kb.example/.mcp"},
+                        "off": {"command": "y", "disabled": True},
+                    }
+                }) + "\n",
+                encoding="utf-8",
+            )
+            parity = collect_mcp_parity(home=h)
+            self.assertEqual(parity["clients"]["codex"], ["codegraph", "exa"])
+            self.assertEqual(parity["clients"]["claude"], ["codegraph", "silverbullet"])
+            self.assertEqual(parity["missing_by_client"]["codex"], ["silverbullet"])
+            self.assertEqual(parity["missing_by_client"]["claude"], ["exa"])
+
     def test_l3_measured_conversion_fidelity_all_16_pairs(self) -> None:
         from agent_session_kit.adapters import parse_session
         from agent_session_kit.convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS
