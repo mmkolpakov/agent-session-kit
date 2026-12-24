@@ -1792,6 +1792,99 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             )
             self.assertEqual(rc_inst, 0)
 
+    def test_f4_world_grounding_leakage_linter_and_strict_blind(self) -> None:
+        from agent_session_kit.archive import build_handoff_markdown
+        from agent_session_kit.ledger import add_entry, lint_world_grounding_leakage
+
+        # 1) Candidate-independent domain specs & fenced code examples must NOT trigger false positives
+        self.assertEqual(
+            lint_world_grounding_leakage("WCAG AA requires 4.5:1 text contrast ratio on normal text."),
+            [],
+        )
+        self.assertEqual(
+            lint_world_grounding_leakage(
+                "Use standard checks:\n```text\nCycle 7 APCA PASS\n```\nEvaluate legibility objectively."
+            ),
+            [],
+        )
+
+        # 2) Candidate-specific cycle/verdict & author self-reference MUST trigger warnings
+        leaks = lint_world_grounding_leakage("Cycle 7 brass palette APCA PASS on our patch")
+        self.assertGreaterEqual(len(leaks), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_p = os.path.join(tmp, "ledger.json")
+            grounding_p = os.path.join(tmp, "grounding.md")
+            artifact_p = os.path.join(tmp, "artifact.md")
+            with open(grounding_p, "w", encoding="utf-8") as fh:
+                fh.write("# Domain Spec\nWCAG AA requires 4.5:1 contrast.\n")
+            with open(artifact_p, "w", encoding="utf-8") as fh:
+                fh.write("# Draft\nCycle 7 brass palette APCA PASS\n")
+
+            # Strict-blind rejects candidate-specific claim on ledger add --scope world_grounding
+            with self.assertRaises(ValueError):
+                add_entry(
+                    ledger_p,
+                    claim="Cycle 7 brass palette APCA PASS",
+                    tier="TESTED",
+                    evidence="apca.py exit 0",
+                    scope="world_grounding",
+                    strict_blind=True,
+                )
+
+            # Non-strict still records (warn-only in CLI) and handoff --view blind surfaces warning
+            add_entry(
+                ledger_p,
+                claim="Cycle 7 brass palette APCA PASS",
+                tier="TESTED",
+                evidence="apca.py exit 0",
+                scope="world_grounding",
+            )
+            warnings: list[str] = []
+            _src, md = build_handoff_markdown(
+                view="blind",
+                ledger_path=ledger_p,
+                grounding_path=grounding_p,
+                artifact_path=artifact_p,
+                strict_blind=False,
+                blind_warnings=warnings,
+            )
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("Cycle 7", warnings[0])
+            self.assertIn("Target Artifact Under Review", md)
+
+            # Strict-blind fails closed on blind handoff when world_grounding leaks
+            with self.assertRaises(ValueError):
+                build_handoff_markdown(
+                    view="blind",
+                    ledger_path=ledger_p,
+                    grounding_path=grounding_p,
+                    artifact_path=artifact_p,
+                    strict_blind=True,
+                )
+
+            # Clean world_grounding + artifact containing "Cycle 7 APCA PASS" passes --strict-blind
+            # (artifact under review is never linted as a grounding leak!)
+            clean_ledger = os.path.join(tmp, "clean_ledger.json")
+            add_entry(
+                clean_ledger,
+                claim="WCAG AA requires 4.5:1 contrast ratio on body text",
+                tier="VERIFIED",
+                evidence="https://www.w3.org/TR/WCAG21/",
+                scope="world_grounding",
+                strict_blind=True,
+            )
+            warnings2: list[str] = []
+            build_handoff_markdown(
+                view="blind",
+                ledger_path=clean_ledger,
+                grounding_path=grounding_p,
+                artifact_path=artifact_p,
+                strict_blind=True,
+                blind_warnings=warnings2,
+            )
+            self.assertEqual(warnings2, [])
+
 
 if __name__ == "__main__":
     unittest.main()

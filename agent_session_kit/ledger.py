@@ -39,6 +39,48 @@ WORLD_SCOPE = "world_grounding"
 
 _MIN_CLAIM_CHARS = 8
 _WS_RE = re.compile(r"\s+")
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_BLIND_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "cycle/candidate reference",
+        re.compile(r"\b(?:cycle\s+#?\d+|(?:candidate|variant|arm)\s+[ABab12])\b", re.IGNORECASE),
+    ),
+    (
+        "author self-reference",
+        re.compile(
+            r"\b(?:our|my)\s+(?:fix|patch|implementation|change|commit|pr|branch|refactor|build|palette|candidate|variant)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "candidate oracle verdict",
+        re.compile(
+            r"\b(?:apca|wcag|oracle|audit|e2e|playwright|unit\s+tests?|build|cycle\s+#?\d+|v\d+\.\d+(?:\.\d+)?)\b"
+            r"[^\n.;]{0,60}\b(?:pass|passed|fail|failed|green|red|winner|loser)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def lint_world_grounding_leakage(text: str) -> list[str]:
+    """Detect candidate-specific or author-internal phrasing in world_grounding text.
+
+    Strips fenced and inline code spans to avoid false positives on technical specs.
+    """
+    stripped = _FENCED_CODE_RE.sub(" ", text or "")
+    stripped = _INLINE_CODE_RE.sub(" ", stripped)
+    hits: list[str] = []
+    seen: set[str] = set()
+    for label, pattern in _BLIND_LEAK_RULES:
+        for m in pattern.finditer(stripped):
+            snippet = _WS_RE.sub(" ", m.group(0).strip())
+            key = f"{label}:{snippet.lower()}"
+            if key not in seen:
+                seen.add(key)
+                hits.append(f"{label}: {snippet!r}")
+    return hits
 
 
 def _now_utc() -> str:
@@ -246,6 +288,7 @@ def add_entry(
     entry_id: str | None = None,
     source: str = "oracle",
     scope: str = DEFAULT_SCOPE,
+    strict_blind: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """Record a grounded fact or REFUTED negative-memory entry with lock, dedup, & cascade."""
     clean_claim = redact_text(_WS_RE.sub(" ", claim.strip()))
@@ -276,6 +319,13 @@ def add_entry(
             f"source={SYNTHETIC_SOURCE!r} is capped at OBSERVED tier (got {tier_u}); "
             "verify with an oracle or human before promoting."
         )
+    if scope_l == WORLD_SCOPE and strict_blind:
+        leaks = lint_world_grounding_leakage(clean_claim)
+        if leaks:
+            raise ValueError(
+                "Refusing candidate-specific claim in scope='world_grounding' (--strict-blind): "
+                + "; ".join(leaks)
+            )
     clean_ev = redact_text(evidence.strip())
     clean_reason = redact_text(reason.strip())
     clean_hash = redact_text(oracle_hash.strip())

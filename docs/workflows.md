@@ -43,8 +43,11 @@ askit handoff --view blind \
   --grounding docs/spec.md \
   --artifact docs/draft.md \
   --ledger .ai/ledger.json \
+  --strict-blind \
   --out -
 ```
+
+Keep `--scope world_grounding` entries strictly candidate-independent (domain standards, user constraints, external specs). Candidate-specific oracle results (for example, `"Cycle 7 palette APCA PASS"`) belong in `author_internal`; `ledger add --scope world_grounding` and `handoff --view blind` warn on candidate-specific phrasing by default and fail closed when `--strict-blind` is set.
 
 ## Iteration loop tracking (`cycle`)
 

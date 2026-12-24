@@ -405,6 +405,8 @@ def build_handoff_markdown(
     grounding_path: str | None = None,
     artifact_path: str | None = None,
     notices_path: str | None = None,
+    strict_blind: bool = False,
+    blind_warnings: list[str] | None = None,
 ) -> tuple[str, str]:
     """Return `(source_ref, handoff_markdown)` for author or blind-review handoff."""
     view_l = view.strip().lower()
@@ -417,10 +419,16 @@ def build_handoff_markdown(
                 "Cross-session notices cannot be attached to --view blind packs "
                 "(notices may leak Author Plane verdicts; use --view author instead)."
             )
-        from .ledger import WORLD_SCOPE, format_rollover_index, load_ledger
+        from .ledger import (
+            WORLD_SCOPE,
+            format_rollover_index,
+            lint_world_grounding_leakage,
+            load_ledger,
+        )
 
         has_world_ledger = False
         world_ledger_md = ""
+        detected_leaks: list[str] = []
         if ledger_path:
             ldata = load_ledger(ledger_path)
             world_active = [
@@ -429,12 +437,33 @@ def build_handoff_markdown(
             ]
             if world_active:
                 has_world_ledger = True
+                for e in world_active:
+                    hits = lint_world_grounding_leakage(str(e.get("claim") or ""))
+                    if hits:
+                        detected_leaks.append(f"ledger:{e.get('id', '?')} ({'; '.join(hits)})")
                 world_ledger_md = format_rollover_index(ledger_path, scope=WORLD_SCOPE).rstrip()
         if not grounding_path and not has_world_ledger:
             raise ValueError(
                 "Blind handoff requires --grounding <file> or a --ledger containing at least one "
                 "ACTIVE world_grounding fact (Blind to Author != Blind to World)."
             )
+
+        g_doc: tuple[str, str, str] | None = None
+        if grounding_path:
+            g_doc = _read_redacted_doc(grounding_path)
+            g_hits = lint_world_grounding_leakage(g_doc[2])
+            if g_hits:
+                detected_leaks.append(f"grounding:{g_doc[0]} ({'; '.join(g_hits)})")
+
+        if detected_leaks:
+            if blind_warnings is not None:
+                blind_warnings.extend(detected_leaks)
+            if strict_blind:
+                raise ValueError(
+                    "Blind handoff rejected (--strict-blind): candidate-specific leakage detected in "
+                    "world grounding (keep world_grounding strictly candidate-independent): "
+                    + "; ".join(detected_leaks)
+                )
 
         brief = [
             "# Blind Review Pack (Author Plane Stripped)",
@@ -444,8 +473,8 @@ def build_handoff_markdown(
             "",
         ]
         source_refs: list[str] = []
-        if grounding_path:
-            g_name, g_hash, g_text = _read_redacted_doc(grounding_path)
+        if g_doc is not None:
+            g_name, g_hash, g_text = g_doc
             source_refs.append(f"grounding:{g_name}@{g_hash}")
             brief.extend([
                 f"## World / Audience Grounding Pack (`{g_name}`, sha256:`{g_hash}`)",

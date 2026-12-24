@@ -2,6 +2,10 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.7.2] - 2026-12-24
+
+- **F4 (Blind A/B world-grounding leakage guard):** added `lint_world_grounding_leakage()` to warn on candidate-specific or cycle/verdict phrasing in `--scope world_grounding` ledger entries and `handoff --view blind` packs (ignoring code spans and never linting `--artifact`), plus `--strict-blind` on `ledger add` and `handoff` for fail-closed enforcement.
+
 ## [1.7.1] - 2026-12-23
 
 - Added GitHub Actions CI matrix across Python 3.10–3.13 (`python3 -W error -m unittest`).
