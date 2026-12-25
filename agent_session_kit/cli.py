@@ -537,6 +537,7 @@ def _cmd_cycle(args: argparse.Namespace) -> int:
             defects=defects,
             oracle_exit=args.oracle_exit,
             oracle_stderr=args.oracle_stderr or "",
+            env_missing=args.env_missing,
             irreversible=args.irreversible,
             contract_path=args.contract,
             note=args.note or "",
@@ -861,7 +862,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--artifact-hash", default=None, help="Explicit artifact hash/commit SHA (alternative to --artifact).")
     p_cr.add_argument("--defects", default="", help="Comma-separated open verifiable defect IDs.")
     p_cr.add_argument("--oracle-exit", type=int, default=0, help="Deterministic oracle exit code (0 = pass).")
-    p_cr.add_argument("--oracle-stderr", default="", help="Optional oracle stderr snippet for stuck-error detection.")
+    p_cr.add_argument("--oracle-stderr", default="", help="Optional oracle stderr snippet for stuck-error and ENV_MISSING detection.")
+    p_cr.add_argument("--env-missing", action="store_true", help="Classify failure as ENV_MISSING (skip pointless repair turns when runtime/deps are absent).")
     p_cr.add_argument("--irreversible", action="store_true", help="Flag an irreversible action requiring human GO.")
     p_cr.add_argument("--contract", default=None, help="Optional path to any spec/contract file to SHA-256 pin (Markdown, OpenSpec, Spec Kit, Lean, Inspect).")
     p_cr.add_argument("--note", default="")

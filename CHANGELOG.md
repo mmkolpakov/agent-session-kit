@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.14.1] - 2026-12-25
+
+- **`ENV_MISSING` decision in `askit cycle record` (`cycle.py`, `cli.py`):** distinguishes missing runtime dependencies (`--env-missing` or conservative auto-detection on `ModuleNotFoundError: No module named`, `command not found`, `AgentSetupTimeoutError`) from solver regressions so post-exit verification loops skip pointless repair turns without tripping sticky `EXCEPTION` halts.
+- **Reproducible Harbor post-exit verifier example (`examples/harbor_arm_d_external_verifier.py`):** standalone gateway-agnostic `CodexExternalVerifier` implementing clean solver + fresh-context post-exit verifier (`effort=low`, `PASS | ENV_MISSING | FAIL`) + hard cap of 1 bounded repair turn.
+
 ## [1.14.0] - 2026-12-25
 
 - **100% gateway-agnostic XDG neutrality:** removed all hardcoded `bifrost` defaults from `agent_session_kit/` (`convert.py` reads optional `--model-provider` / `$AGENT_MODEL_PROVIDER`; `hooks.py` reads `$AGENT_ROLES_PATH` / `~/.config/agent/roles.json`; `audit.py` reads `.agent/receipts/*.jsonl`, `$AGENT_RECEIPTS_DIR`, `$AGENT_STATE_HOME/receipts`, and `AEK_RECEIPTS_PATHS`). Enforced by a CI test verifying zero `bifrost` references across `agent_session_kit/*.py`.

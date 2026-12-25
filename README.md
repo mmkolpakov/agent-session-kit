@@ -110,6 +110,7 @@ All default paths can be overridden with environment variables:
 
 - [skills/agent-sessions/SKILL.md](skills/agent-sessions/SKILL.md) — portable `agentskills.io` skill for `pack`/`restore`, `handoff`, and `convert`
 - [examples/blind-handoff-workflow.md](examples/blind-handoff-workflow.md) — cross-agent blind handoff & L3 conversion workflow recipe
+- [examples/harbor_arm_d_external_verifier.py](examples/harbor_arm_d_external_verifier.py) — reproducible Harbor 0.31+ external post-exit fresh-context verifier (`effort=low`, `PASS | ENV_MISSING | FAIL`, max 1 repair turn)
 - [docs/compatibility.md](docs/compatibility.md) — full support matrix, sidecar handling, and alternatives
 - [docs/workflows.md](docs/workflows.md) — optional `ledger`, blind review packs, `cycle`, `notice`, and `metrics`
 - [SECURITY.md](SECURITY.md) — threat model, redaction limits, and bundle encryption

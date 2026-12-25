@@ -976,9 +976,24 @@ class TestCycleConvergenceAndNotices(unittest.TestCase):
             self.assertIn("stuck_oracle", s3["reason"])
             ack_cycle(cp2, actor="alice", reason="Fixed root cause")
 
-            # Clean green zero defects -> CONVERGED; irreversible -> EXCEPTION
+            # Clean green zero defects -> CONVERGED; ENV_MISSING (auto + explicit) does not trigger sticky EXCEPTION
             s4 = record_cycle(cp2, artifact_hash="h4", defects=[], oracle_exit=0)
             self.assertEqual(s4["decision"], "CONVERGED")
+            s_env_auto = record_cycle(
+                cp2,
+                artifact_hash="h4b",
+                defects=["missing_torch"],
+                oracle_exit=1,
+                oracle_stderr="ModuleNotFoundError: No module named 'torch'",
+            )
+            self.assertEqual(s_env_auto["decision"], "ENV_MISSING")
+            self.assertTrue(s_env_auto["env_missing"])
+            # Explicit --env-missing via CLI also emits ENV_MISSING and allows continuing once env is fixed
+            self.assertEqual(
+                cli_main(["cycle", "--file", cp2, "record", "--artifact-hash", "h4c", "--oracle-exit", "1", "--env-missing"]),
+                0,
+            )
+            self.assertEqual(load_cycle_state(cp2)["cycles"][-1]["decision"], "ENV_MISSING")
             s5 = record_cycle(cp2, artifact_hash="h5", defects=[], oracle_exit=0, irreversible=True)
             self.assertEqual(s5["decision"], "EXCEPTION")
             self.assertIn("irreversible", s5["reason"])

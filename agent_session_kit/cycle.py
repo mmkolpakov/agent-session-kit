@@ -29,6 +29,19 @@ DEFAULT_CYCLE_PATH = os.path.expanduser(
 )
 STUCK_ORACLE_THRESHOLD = 3
 _WS_RE = re.compile(r"\s+")
+_ENV_MISSING_RE = re.compile(
+    r"(?:ModuleNotFoundError:\s*No module named\b|"
+    r"command not found\b|"
+    r"not found in PATH\b|"
+    r"Cannot find module\b|"
+    r"AgentSetupTimeoutError\b)",
+    re.IGNORECASE,
+)
+
+
+def detect_env_missing(oracle_stderr: str) -> bool:
+    """Return True when oracle stderr indicates a missing runtime dependency or setup binary."""
+    return bool(oracle_stderr and _ENV_MISSING_RE.search(oracle_stderr))
 
 
 def _now_utc() -> str:
@@ -121,12 +134,13 @@ def record_cycle(
     defects: list[str] | None = None,
     oracle_exit: int = 0,
     oracle_stderr: str = "",
+    env_missing: bool = False,
     irreversible: bool = False,
     contract_path: str | None = None,
     note: str = "",
     extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Record one iteration and deterministically compute CONTINUE | CONVERGED | EXCEPTION."""
+    """Record one iteration and deterministically compute CONTINUE | CONVERGED | ENV_MISSING | EXCEPTION."""
     if artifact_path and artifact_hash:
         raise ValueError("Specify either artifact_path or artifact_hash, not both.")
     if artifact_path:
@@ -196,6 +210,8 @@ def record_cycle(
                 else:
                     break
 
+        is_env_missing = bool(env_missing) or (oracle_exit != 0 and detect_env_missing(oracle_stderr))
+
         decision = "CONTINUE"
         reason = "progress"
         if irreversible:
@@ -207,6 +223,9 @@ def record_cycle(
         elif contract_mutated:
             decision = "EXCEPTION"
             reason = "contract_mutated_without_approval"
+        elif is_env_missing:
+            decision = "ENV_MISSING"
+            reason = "environment_dependency_missing"
         elif prev_key != state_key and state_key in earlier_keys:
             decision = "EXCEPTION"
             reason = "oscillation_detected_A_to_B_to_A"
@@ -239,6 +258,7 @@ def record_cycle(
             "reopened": reopened,
             "oracle_exit": int(oracle_exit),
             "oracle_stderr_hash": err_hash,
+            "env_missing": is_env_missing,
             "irreversible": bool(irreversible),
         }
         if c_hash:
