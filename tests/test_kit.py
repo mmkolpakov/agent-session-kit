@@ -7,9 +7,15 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from agent_session_kit.adapters import SourceRoots, parse_claude, parse_codex
 from agent_session_kit.archive import (
@@ -2125,23 +2131,22 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             with self.assertRaises(ValueError):
                 record_audit("bad3", ["missing/*.tex"], root=root)
 
-            # 2) Record Tier 3 receipt with declared oracle digest; .ai/audits.json and node_modules excluded automatically
+            # 2) Record Tier 3 receipt with executed oracle; .ai/audits.json and node_modules excluded automatically
             rec1 = record_audit(
                 "blind-matrix",
                 ["paper.tex", "cover.md", "src/**/*.py"],
                 root=root,
                 tier=3,
                 verdict="PASS",
-                oracle_cmd="pytest -q",
-                oracle_exit=0,
-                oracle_digest="sha256:0123456789abcdef0123456789abcdef",
+                oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                run_oracle=True,
                 coverage=["light", "dark"],
                 note="3-family blind matrix",
             )
             self.assertEqual(sorted(rec1["files"].keys()), ["cover.md", "paper.tex", "src/sim.py"])
             self.assertEqual(rec1["verdict"], "PASS")
             self.assertTrue(rec1["oracle_verified"])
-            self.assertEqual(rec1["oracle_proof_mode"], "declared")
+            self.assertEqual(rec1["oracle_proof_mode"], "executed")
             self.assertTrue(rec1["receipt_id"].startswith("a_"))
 
             # Re-recording after touch-only with identical inputs/coverage/oracle produces identical receipt_id!
@@ -2154,9 +2159,8 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 root=root,
                 tier=3,
                 verdict="PASS",
-                oracle_cmd="pytest -q",
-                oracle_exit=0,
-                oracle_digest="sha256:0123456789abcdef0123456789abcdef",
+                oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                run_oracle=True,
                 coverage=["dark", "light"],
             )
             self.assertEqual(rec1["receipt_id"], rec2["receipt_id"])
@@ -2338,12 +2342,15 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
 
             # Pin NEVER/MUST invariants (human sorted before agent, NEVER before MUST, secrets redacted)
             p_agent = add_invariant(lp, kind="MUST", rule="Run unit tests", authority="agent", scope="backend")
-            p_human_must = add_invariant(lp, kind="MUST", rule="Test light and dark themes", authority="human")
+            p_human_must = add_invariant(
+                lp, kind="MUST", rule="Test light and dark themes", authority="human", human_authorized=True
+            )
             p_human_never = add_invariant(
                 lp,
                 kind="NEVER",
                 rule="Never add crude LOC CI self-blocks (token sk-123456789012345678901234)",
                 authority="human",
+                human_authorized=True,
             )
             self.assertNotIn("sk-1234567890", p_human_never["rule"])
             ordered = list_invariants(lp)
@@ -2483,7 +2490,13 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertTrue(is_ephemeral_session_dir(brain_p, ephemeral_roots=[custom_ephemeral.resolve()]))
 
             # Nested git repo stops at its own .git boundary (never leaks upward to parent ledger)
-            add_invariant(repo / ".ai" / "ledger.json", kind="NEVER", rule="No custom emulators", authority="human")
+            add_invariant(
+                repo / ".ai" / "ledger.json",
+                kind="NEVER",
+                rule="No custom emulators",
+                authority="human",
+                human_authorized=True,
+            )
             nested = repo / "nested_subrepo"
             (nested / "src").mkdir(parents=True)
             (nested / ".git").write_text("gitdir: ../.git/modules/nested\n", encoding="utf-8")

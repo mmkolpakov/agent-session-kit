@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Iterator
@@ -601,6 +602,20 @@ def refute_entry(
         return target, invalidated
 
 
+def is_human_authorized(explicit_grant: bool | None = None) -> bool:
+    """Return True only for an explicit grant, ASKIT_HUMAN_GRANT=1, or interactive human TTY (not agent mode)."""
+    if explicit_grant is not None:
+        return bool(explicit_grant)
+    if os.environ.get("ASKIT_HUMAN_GRANT", "").strip() == "1":
+        return True
+    if os.environ.get("ASKIT_AGENT_MODE", "").strip() == "1":
+        return False
+    try:
+        return bool(hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    except Exception:
+        return False
+
+
 def add_invariant(
     path: str | Path,
     *,
@@ -610,14 +625,27 @@ def add_invariant(
     authority: str = "agent",
     reason: str = "",
     invariant_id: str | None = None,
+    human_authorized: bool | None = None,
 ) -> dict[str, Any]:
-    """Pin or update a durable NEVER/MUST invariant in `.ai/ledger.json` (data-driven, atomic, secret-redacted)."""
+    """Pin or update a durable NEVER/MUST invariant in `.ai/ledger.json` (data-driven, atomic, secret-redacted).
+
+    Non-nagging authority protection:
+    - Agents can freely pin operational invariants (`authority="agent"`) without human approval.
+    - Non-interactive `authority="human"` claims are transparently recorded as `authority="agent"` with
+      `claimed_authority="human"` (tamper-evident, zero workflow stall).
+    - Existing `authority="human"` invariants are immutable to unattested agent calls.
+    """
     kind_u = str(kind or "").strip().upper()
     if kind_u not in INVARIANT_KINDS:
         raise ValueError(f"Invalid invariant kind {kind!r}; expected one of {', '.join(INVARIANT_KINDS)}")
-    auth_l = str(authority or "human").strip().lower()
+    auth_l = str(authority or "agent").strip().lower()
     if auth_l not in INVARIANT_AUTHORITIES:
         raise ValueError(f"Invalid authority {authority!r}; expected one of {', '.join(INVARIANT_AUTHORITIES)}")
+    human_ok = is_human_authorized(human_authorized)
+    claimed_authority = ""
+    if auth_l == "human" and not human_ok:
+        claimed_authority = "human"
+        auth_l = "agent"
     clean_scope = str(scope or "global").strip()
     if not _INVARIANT_SCOPE_RE.match(clean_scope):
         raise ValueError(f"Invalid invariant scope {scope!r}: use 1-64 chars of [A-Za-z0-9_.:/-].")
@@ -644,11 +672,20 @@ def add_invariant(
             None,
         )
         if existing is not None:
+            if existing.get("authority") == "human" and not human_ok:
+                raise PermissionError(
+                    f"Cannot modify human-authorized invariant {existing['id']!r} without interactive TTY "
+                    "or ASKIT_HUMAN_GRANT=1."
+                )
             existing["kind"] = kind_u
             existing["rule"] = clean_rule
             existing["scope"] = clean_scope
             existing["authority"] = auth_l
             existing["active"] = True
+            if claimed_authority:
+                existing["claimed_authority"] = claimed_authority
+            else:
+                existing.pop("claimed_authority", None)
             if clean_reason:
                 existing["reason"] = clean_reason
             existing["updated_utc"] = now
@@ -664,6 +701,8 @@ def add_invariant(
                 "created_utc": now,
                 "updated_utc": now,
             }
+            if claimed_authority:
+                target["claimed_authority"] = claimed_authority
             if clean_reason:
                 target["reason"] = clean_reason
             invs.append(target)
@@ -709,8 +748,9 @@ def remove_invariant(
     *,
     invariant_id: str,
     disable_only: bool = False,
+    human_authorized: bool | None = None,
 ) -> bool:
-    """Remove or soft-disable a pinned invariant by ID."""
+    """Remove or soft-disable a pinned invariant by ID (human-owned pins require human TTY or ASKIT_HUMAN_GRANT=1)."""
     target_id = str(invariant_id or "").strip()
     if not target_id:
         raise ValueError("Invariant ID is required.")
@@ -723,6 +763,11 @@ def remove_invariant(
         idx = next((i for i, x in enumerate(invs) if x.get("id") == target_id), None)
         if idx is None:
             return False
+        if invs[idx].get("authority") == "human" and not is_human_authorized(human_authorized):
+            raise PermissionError(
+                f"Cannot remove or disable human-authorized invariant {target_id!r} without interactive TTY "
+                "or ASKIT_HUMAN_GRANT=1."
+            )
         if disable_only:
             invs[idx]["active"] = False
             invs[idx]["updated_utc"] = _now_utc()
@@ -735,6 +780,7 @@ def remove_invariant(
 def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
     counts = {
         "pins": 0,
+        "unattested_human_claims": 0,
         "proven": 0,
         "tested": 0,
         "verified": 0,
@@ -746,6 +792,8 @@ def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
     for inv in data.get("invariants") or []:
         if inv.get("active", True):
             counts["pins"] += 1
+            if inv.get("claimed_authority") == "human" and inv.get("authority") != "human":
+                counts["unattested_human_claims"] += 1
     for e in data.get("entries") or []:
         st = str(e.get("status") or "ACTIVE").upper()
         if st == "REFUTED":

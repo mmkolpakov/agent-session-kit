@@ -672,6 +672,11 @@ def install_prompt_hooks(
     return results
 
 
+def _mcp_parity_ignore() -> frozenset[str]:
+    raw = os.environ.get("ASKIT_MCP_PARITY_IGNORE", "")
+    return frozenset(x.strip() for x in raw.split(",") if x.strip())
+
+
 def _read_codex_enabled_mcps(cfg: Path) -> set[str]:
     if not cfg.is_file():
         return set()
@@ -679,6 +684,7 @@ def _read_codex_enabled_mcps(cfg: Path) -> set[str]:
         text = cfg.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return set()
+    ignored = _mcp_parity_ignore()
     try:
         import tomllib  # Python 3.11+
         raw = tomllib.loads(text)
@@ -688,7 +694,7 @@ def _read_codex_enabled_mcps(cfg: Path) -> set[str]:
         return {
             str(k)
             for k, v in ms.items()
-            if isinstance(v, dict) and v.get("enabled", True) is not False and str(k) != "node_repl"
+            if isinstance(v, dict) and v.get("enabled", True) is not False and str(k) not in ignored
         }
     except Exception:
         # Minimal Python 3.10 fallback
@@ -703,7 +709,7 @@ def _read_codex_enabled_mcps(cfg: Path) -> set[str]:
                 cur = None
             elif cur and ln.replace(" ", "") == "enabled=false":
                 enabled[cur] = False
-        return {k for k, on in enabled.items() if on and k != "node_repl"}
+        return {k for k, on in enabled.items() if on and k not in ignored}
 
 
 def _read_json_enabled_mcps(cfg: Path) -> set[str]:
@@ -716,11 +722,28 @@ def _read_json_enabled_mcps(cfg: Path) -> set[str]:
     ms = raw.get("mcpServers") if isinstance(raw, dict) else None
     if not isinstance(ms, dict):
         return set()
+    ignored = _mcp_parity_ignore()
     return {
         str(k)
         for k, v in ms.items()
-        if isinstance(v, dict) and v.get("disabled", False) is not True and v.get("enabled", True) is not False
+        if isinstance(v, dict)
+        and v.get("disabled", False) is not True
+        and v.get("enabled", True) is not False
+        and str(k) not in ignored
     }
+
+
+def _resolve_antigravity_mcp_config(home: Path) -> Path:
+    explicit = os.environ.get("ASKIT_ANTIGRAVITY_MCP_CONFIG", "").strip()
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    for cand in (
+        home / ".gemini" / "antigravity" / "mcp_config.json",
+        home / ".config" / "Antigravity" / "User" / "mcp.json",
+    ):
+        if cand.is_file():
+            return cand
+    return home / ".gemini" / "antigravity" / "mcp_config.json"
 
 
 def collect_mcp_parity(home: str | Path | None = None) -> dict[str, Any]:
@@ -730,7 +753,8 @@ def collect_mcp_parity(home: str | Path | None = None) -> dict[str, Any]:
         "codex": (h / ".codex" / "config.toml", _read_codex_enabled_mcps),
         "claude": (h / ".claude.json", _read_json_enabled_mcps),
         "qwen": (h / ".qwen" / "settings.json", _read_json_enabled_mcps),
-        "antigravity": (h / ".gemini" / "antigravity" / "mcp_config.json", _read_json_enabled_mcps),
+        "gigacode": (h / ".gigacode" / "settings.json", _read_json_enabled_mcps),
+        "antigravity": (_resolve_antigravity_mcp_config(h), _read_json_enabled_mcps),
     }
     by_client: dict[str, list[str]] = {}
     for client, (path, loader) in candidates.items():

@@ -25,11 +25,12 @@ def _parse_iso(raw: Any) -> dt.datetime | None:
         return None
 
 
-def _count_transcript_turns(agent: str, path: str, cutoff: dt.datetime) -> tuple[int, int, int]:
-    """Return `(total_user_turns, window_user_turns, subagent_calls)` for one transcript."""
+def _count_transcript_turns(agent: str, path: str, cutoff: dt.datetime) -> tuple[int, int, int, int]:
+    """Return `(total_user_turns, window_user_turns, subagent_calls, max_input_tokens)` for one transcript."""
     total_u = 0
     win_u = 0
     sub_calls = 0
+    max_ctx = 0
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -42,6 +43,9 @@ def _count_transcript_turns(agent: str, path: str, cutoff: dt.datetime) -> tuple
                     continue
                 if not isinstance(rec, dict):
                     continue
+                it = rec.get("input_tokens")
+                if isinstance(it, int) and it > max_ctx:
+                    max_ctx = it
                 is_user = False
                 ts = _parse_iso(rec.get("created_at") or rec.get("timestamp"))
                 if agent == "antigravity":
@@ -69,7 +73,10 @@ def _count_transcript_turns(agent: str, path: str, cutoff: dt.datetime) -> tuple
                         win_u += 1
     except OSError:
         pass
-    return total_u, win_u, sub_calls
+    return total_u, win_u, sub_calls, max_ctx
+
+
+CONTEXT_WARN_TOKENS = 240_000
 
 
 def collect_session_metrics(
@@ -77,7 +84,7 @@ def collect_session_metrics(
     *,
     hours: float = 24.0,
 ) -> dict[str, Any]:
-    """Compute human-turn frequency and transcript size KPIs across active sessions."""
+    """Compute human-turn frequency, transcript size, and context-budget KPIs across active sessions."""
     if hours <= 0:
         raise ValueError("hours must be > 0.")
     src_roots = roots or SourceRoots()
@@ -85,6 +92,7 @@ def collect_session_metrics(
     cutoff = now - dt.timedelta(hours=float(hours))
 
     sessions: list[dict[str, Any]] = []
+    over_budget_children: list[dict[str, Any]] = []
     for agent in SUPPORTED_AGENTS:
         for path in discover_session_files(agent, src_roots):
             try:
@@ -94,14 +102,16 @@ def collect_session_metrics(
             mtime = dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
             if mtime < cutoff:
                 continue
-            total_u, win_u, sub_calls = _count_transcript_turns(agent, path, cutoff)
-            if total_u == 0:
-                continue  # skip child subagents with zero direct human turns
+            total_u, win_u, sub_calls, max_ctx = _count_transcript_turns(agent, path, cutoff)
             sid = (
                 os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
                 if agent == "antigravity"
                 else os.path.splitext(os.path.basename(path))[0]
             )
+            if total_u == 0:
+                if max_ctx >= CONTEXT_WARN_TOKENS:
+                    over_budget_children.append({"agent": agent, "session_id": sid, "max_ctx": max_ctx})
+                continue  # skip child subagents with zero direct human turns
             sessions.append({
                 "agent": agent,
                 "session_id": sid,
@@ -109,6 +119,7 @@ def collect_session_metrics(
                 "total_user_turns": total_u,
                 "window_user_turns": win_u,
                 "subagent_calls": sub_calls,
+                "max_ctx": max_ctx,
                 "updated_utc": mtime.strftime("%Y-%m-%dT%H:%M:%SZ"),
             })
 
@@ -126,6 +137,7 @@ def collect_session_metrics(
         "turns_per_hour": turns_per_hr,
         "avg_minutes_between_human_turns": avg_min_between,
         "total_transcript_kb": total_kb,
+        "over_240k_subagents": over_budget_children,
         "sessions": sessions,
     }
 
@@ -138,10 +150,18 @@ def format_metrics_markdown(report: dict[str, Any]) -> str:
         f"### Session & Micromanagement KPI (last {hrs:g}h)",
         f"- Active parent sessions: **{report['active_parent_sessions']}** | Total size: **{report['total_transcript_kb'] / 1024:.1f} MB**",
         f"- Human turns in window: **{report['total_window_human_turns']}** ({report['turns_per_hour']}/hr, {cadence})",
+    ]
+    over_sub = report.get("over_240k_subagents") or []
+    if over_sub:
+        lines.append(
+            f"- Advisory: **{len(over_sub)}** child subagent(s) exceeded {CONTEXT_WARN_TOKENS // 1000}K context "
+            f"(max `{max(x['max_ctx'] for x in over_sub):,}` tok)"
+        )
+    lines.extend([
         "",
         "| Agent | Session | Window Turns | Total Turns | Subagents | Size (KB) |",
         "|---|---|---:|---:|---:|---:|",
-    ]
+    ])
     if not report["sessions"]:
         lines.append("| *(none)* | - | 0 | 0 | 0 | 0 |")
     else:

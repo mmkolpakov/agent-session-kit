@@ -21,14 +21,17 @@ from .archive import (
     search_archived_sessions,
 )
 from .audit import (
+    AUDIT_CLASSES,
     AUDIT_TIERS,
     AUDIT_VERDICTS,
     DEFAULT_AUDITS_REL,
     DEFAULT_ORACLE_TIMEOUT_S,
     check_audits,
     format_audit_report,
+    load_audits,
     record_audit,
     remove_audit,
+    resolve_audits_path,
 )
 from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
@@ -63,6 +66,7 @@ from .ledger import (
     add_invariant,
     format_rollover_index,
     is_ephemeral_session_dir,
+    ledger_counts,
     list_invariants,
     load_ledger,
     refute_entry,
@@ -132,7 +136,8 @@ def _cmd_pin(args: argparse.Namespace) -> int:
             print(json.dumps(rec, indent=2, ensure_ascii=False))
         else:
             sc_tag = f" ({rec['scope']})" if rec["scope"] != "global" else ""
-            print(f"[{rec['kind']}:{rec['authority']}]{sc_tag} {rec['id']}: {rec['rule']}")
+            cl_tag = " [claimed:human->agent]" if rec.get("claimed_authority") == "human" else ""
+            print(f"[{rec['kind']}:{rec['authority']}]{sc_tag}{cl_tag} {rec['id']}: {rec['rule']}")
         return 0
     if act == "list":
         invs = list_invariants(
@@ -181,6 +186,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             root=args.root,
             audits_path=args.file,
             tier=args.tier,
+            audit_class=args.audit_class,
             verdict=args.verdict,
             excludes=raw_excludes,
             note=args.note,
@@ -191,6 +197,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             oracle_exit=args.oracle_exit,
             oracle_digest=args.oracle_digest or "",
             coverage=args.coverage,
+            council_receipt=args.council_receipt or "",
+            skip_ledger=args.skip_ledger,
             require_oracle=not args.allow_unverified,
         )
         if args.json:
@@ -220,11 +228,11 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "remove":
-        removed = remove_audit(args.name, root=args.root, audits_path=args.file)
+        removed = remove_audit(args.name, root=args.root, audits_path=args.file, reason=args.reason or "")
         if not removed:
             print(f"Audit `{args.name}` not found.", file=sys.stderr)
             return 1
-        print(f"Removed audit `{args.name}`.")
+        print(f"Removed audit `{args.name}` (tombstone recorded).")
         return 0
 
     raise ValueError(f"Unknown audit subcommand: {cmd}")
@@ -653,6 +661,38 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 print(f"    * {client} missing: {', '.join(miss)}")
         elif len(parity["clients"]) >= 2:
             print("  - parity: OK (all detected clients expose the same MCP servers)")
+
+    # Advisory backup timer & workspace anti-gaming hygiene
+    if os.path.isdir("/run/systemd/system"):
+        en = subprocess.run(
+            ["systemctl", "--user", "is-enabled", "agent-session-backup.timer"],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        ac = subprocess.run(
+            ["systemctl", "--user", "is-active", "agent-session-backup.timer"],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        t_state = f"enabled={en or 'not-installed'}, active={ac or 'inactive'}"
+        print(f"\nBackup timer (systemd --user): {t_state}")
+
+    try:
+        lp = resolve_default_ledger_path(os.getcwd(), None)
+        if lp.is_file():
+            lc = ledger_counts(load_ledger(lp))
+            if lc.get("unattested_human_claims"):
+                print(
+                    f"  - ledger advisory ({lp}): {lc['unattested_human_claims']} unattested human-authority claim(s) "
+                    "(recorded as agent)"
+                )
+        _rp, ap = resolve_audits_path(os.getcwd(), None)
+        if ap.is_file():
+            adata = load_audits(ap)
+            unv_cnt = sum(1 for v in (adata.get("audits") or {}).values() if isinstance(v, dict) and v.get("verdict") == "UNVERIFIED")
+            tomb_cnt = len(adata.get("tombstones") or [])
+            if unv_cnt or tomb_cnt:
+                print(f"  - audits advisory ({ap}): UNVERIFIED={unv_cnt}, tombstones={tomb_cnt}")
+    except Exception:
+        pass
     return 0
 
 
@@ -945,6 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Relative file path or glob pattern (comma-separated or repeatable).",
     )
     p_ar.add_argument("--tier", type=int, choices=AUDIT_TIERS, default=3, help="Verification tier: 1 (deterministic), 2 (diff-scoped), 3 (frozen-RC matrix).")
+    p_ar.add_argument("--class", dest="audit_class", choices=AUDIT_CLASSES, default="code", help="Audit class: code (default; rejects md-only inputs), design, or ops.")
     p_ar.add_argument("--verdict", choices=AUDIT_VERDICTS, default="PASS")
     p_ar.add_argument("--exclude", action="append", default=[], help="Extra relative exclude glob(s) (comma-separated or repeatable).")
     p_ar.add_argument("--note", default="", help="Optional short summary note (secrets redacted).")
@@ -954,7 +995,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--oracle-exit", type=int, default=None, help="Pre-run oracle exit code (0 = pass; non-zero forces FAIL).")
     p_ar.add_argument("--oracle-digest", default="", help="Pre-run oracle output/log SHA-256 digest.")
     p_ar.add_argument("--oracle-timeout", type=int, default=DEFAULT_ORACLE_TIMEOUT_S, help=f"Timeout in seconds for --run-oracle (default: {DEFAULT_ORACLE_TIMEOUT_S}).")
-    p_ar.add_argument("--coverage", action="append", default=[], help="Verified coverage axes (comma-separated or repeatable, e.g. light,dark,tailscale).")
+    p_ar.add_argument("--coverage", action="append", default=[], help="Verified coverage axes (comma-separated or repeatable; required for Tier 3 PASS).")
+    p_ar.add_argument("--council-receipt", default="", help="Optional Bifrost compare_models server receipt_id (q_...) to verify quorum & mcp-stdio transport.")
+    p_ar.add_argument("--skip-ledger", default=None, help="Optional skip-ledger.json path; expired or unowned skips force FAIL.")
     p_ar.add_argument("--allow-unverified", action="store_true", help="Allow PASS without oracle proof (records oracle_verified=false; otherwise downgraded to UNVERIFIED).")
     p_ar.add_argument("--json", action="store_true")
     p_ar.set_defaults(func=_cmd_audit)
@@ -969,8 +1012,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_al.add_argument("--json", action="store_true")
     p_al.set_defaults(func=_cmd_audit)
 
-    p_arm = au_sub.add_parser("remove", help="Remove a named audit receipt.")
+    p_arm = au_sub.add_parser("remove", help="Remove a named audit receipt (records an append-only tombstone).")
     p_arm.add_argument("name", help="Audit name to delete.")
+    p_arm.add_argument("--reason", default="", help="Optional reason stored in the tombstone.")
     p_arm.set_defaults(func=_cmd_audit)
 
     p_ih = sub.add_parser(
@@ -998,6 +1042,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (BundleError, FileNotFoundError, KeyError, ValueError) as exc:
+    except (BundleError, FileNotFoundError, KeyError, PermissionError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

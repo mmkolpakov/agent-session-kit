@@ -35,13 +35,128 @@ from .redact import redact_text
 AUDIT_SCHEMA_VERSION = 1
 DEFAULT_AUDITS_REL = ".ai/audits.json"
 AUDIT_TIERS = (1, 2, 3)
+AUDIT_CLASSES = ("code", "design", "ops")
 AUDIT_VERDICTS = ("PASS", "FAIL", "DEFER", "UNVERIFIED")
 DEFAULT_ORACLE_TIMEOUT_S = 120
 MAX_ORACLE_TIMEOUT_S = 3600
 MAX_COVERAGE_AXES = 24
+DEFAULT_QUORUM_RECEIPTS_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", "~/.cache/bifrost/quorum-receipts.jsonl")
+)
+_DOC_EXTS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
+_INLINE_EVAL_BINS = frozenset({"python", "python3", "node", "sh", "bash", "zsh", "dash", "perl", "ruby"})
+_TRIVIAL_NOOP_BINS = frozenset({"true", "echo", "printf", ":"})
+_CMD_WRAPPERS = frozenset({"env", "command", "nohup", "nice", "time", "timeout"})
+_SHELL_OPS = frozenset({"&&", "||", ";", "|"})
+
+
+def _is_inline_eval_cmd(cmd: str, root_p: Path) -> bool:
+    """Fail-closed check for inline/self-attested interpreter or trivial no-op commands on doc-only inputs.
+
+    Inspects every command segment (split on shell operators `&&`, `||`, `;`, `|`):
+    - Trivial no-op binaries (`true`, `echo`, `printf`, `:`) fail closed (`True`).
+    - Known interpreters (`python*`, `node`, `sh`, `bash`, `zsh`, `dash`, `perl`, `ruby`) return `False`
+      ONLY when zero eval/stdin flags appear before `--` AND a regular script file inside `root_p` is passed.
+    """
+    try:
+        tokens = shlex.split(str(cmd or "").strip())
+    except ValueError:
+        return True
+    if not tokens:
+        return False
+
+    # Split into segments on shell control operators so compound strings never hide an inline segment
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_OPS:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    if not segments:
+        return False
+
+    root_res = root_p.resolve()
+
+    def _is_repo_script(tok: str) -> bool:
+        if not tok or tok.startswith("-"):
+            return False
+        p = Path(os.path.expanduser(tok))
+        cand = p if p.is_absolute() else (root_res / p)
+        try:
+            res = cand.resolve()
+            return res.is_file() and res.is_relative_to(root_res)
+        except OSError:
+            return False
+
+    for argv in segments:
+        idx = 0
+        while idx < len(argv):
+            tok = argv[idx]
+            if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].replace("_", "").isalnum():
+                idx += 1
+                continue
+            base = os.path.basename(tok).lower()
+            if base in _CMD_WRAPPERS:
+                idx += 1
+                while idx < len(argv) and argv[idx].startswith("-"):
+                    opt = argv[idx]
+                    idx += 1
+                    if base == "env" and (opt in ("-S", "--split-string") or opt.startswith("-S")):
+                        return True
+                    if base == "env" and opt in ("-u", "--unset", "-C", "--chdir") and idx < len(argv):
+                        idx += 1
+                    elif base in ("nice", "timeout") and opt in ("-n", "-s", "-k", "--signal", "--kill-after") and idx < len(argv):
+                        idx += 1
+                if base == "timeout" and idx < len(argv) and not argv[idx].startswith("-"):
+                    idx += 1
+                continue
+            break
+        if idx >= len(argv):
+            continue
+        base = os.path.basename(argv[idx]).lower()
+        if base.startswith("python3.") or base.startswith("python2."):
+            base = "python3"
+        if base in _TRIVIAL_NOOP_BINS:
+            return True
+        if base not in _INLINE_EVAL_BINS:
+            continue
+
+        def _is_eval_flag(tok: str) -> bool:
+            if tok in ("-", "-c", "-e", "-p", "--eval", "--print") or tok.startswith(("--eval=", "--print=")):
+                return True
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+                short = tok[1:]
+                if base in ("python", "python3", "sh", "bash", "zsh", "dash") and "c" in short:
+                    return True
+                if base in ("node", "perl", "ruby") and ("e" in short or "p" in short):
+                    return True
+            return False
+
+        after_dd = False
+        has_repo_script = False
+        for tok in argv[idx + 1 :]:
+            if not after_dd:
+                if tok == "--":
+                    after_dd = True
+                    continue
+                if _is_eval_flag(tok):
+                    return True
+                if tok.startswith("-"):
+                    continue
+            if _is_repo_script(tok):
+                has_repo_script = True
+        if not has_repo_script:
+            return True
+    return False
 _NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\Z")
 _AXIS_RE = re.compile(r"\A[A-Za-z0-9_.:/-]{1,48}\Z")
 _DIGEST_RE = re.compile(r"\A(?:sha256:)?[0-9a-fA-F]{16,128}\Z")
+_RECEIPT_ID_RE = re.compile(r"\Aq_[0-9a-fA-F]{8,64}\Z")
 _GLOB_CHARS = ("*", "?", "[")
 
 DEFAULT_EXCLUDE_DIRS = frozenset({".git", ".ai", "__pycache__", "node_modules", ".venv", "venv"})
@@ -76,6 +191,97 @@ def _validate_verdict(verdict: str) -> str:
     if v not in AUDIT_VERDICTS:
         raise ValueError(f"Invalid audit verdict {verdict!r}: expected one of {', '.join(AUDIT_VERDICTS)}.")
     return v
+
+
+def _validate_audit_class(audit_class: str) -> str:
+    c = str(audit_class or "code").strip().lower()
+    if c not in AUDIT_CLASSES:
+        raise ValueError(f"Invalid audit class {audit_class!r}: expected one of {', '.join(AUDIT_CLASSES)}.")
+    return c
+
+
+def _all_doc_files(relpaths: list[str]) -> bool:
+    return bool(relpaths) and all(Path(p).suffix.lower() in _DOC_EXTS for p in relpaths)
+
+
+def _verify_council_receipt(
+    receipt_id: str,
+    receipts_path: str | Path | None = None,
+) -> tuple[bool, str]:
+    """Verify a server-issued Bifrost compare_models receipt_id against the local append-only JSONL log."""
+    rid = str(receipt_id or "").strip()
+    if not _RECEIPT_ID_RE.match(rid):
+        return False, "invalid_format"
+    store = Path(os.path.expanduser(str(receipts_path or os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", DEFAULT_QUORUM_RECEIPTS_PATH))))
+    if not store.is_file():
+        return False, "store_missing"
+    matched: dict[str, Any] | None = None
+    try:
+        with store.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("receipt_id") == rid:
+                    matched = rec
+    except OSError:
+        return False, "store_unreadable"
+    if matched is None:
+        return False, "not_found"
+    if matched.get("quorum_met") is not True:
+        return False, "quorum_not_met"
+    transport = str(matched.get("transport") or "").strip().lower()
+    if transport != "mcp-stdio":
+        return False, f"untrusted_transport:{transport or 'unknown'}"
+    return True, "verified"
+
+
+def _validate_skip_ledger(skip_ledger_path: str | Path, root_p: Path) -> tuple[bool, list[str]]:
+    """Validate a fail-closed skip-ledger.json (every test skip needs id/test, reason, owner, future expires_utc)."""
+    raw_p = Path(os.path.expanduser(str(skip_ledger_path)))
+    lp = raw_p if raw_p.is_absolute() else (root_p / raw_p)
+    if not lp.is_file():
+        return False, [f"skip_ledger_missing:{skip_ledger_path}"]
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, [f"skip_ledger_invalid:{exc}"]
+    entries = data.get("skips") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return False, ["skip_ledger_expected_list_or_skips_key"]
+    now = dt.datetime.now(dt.timezone.utc)
+    violations: list[str] = []
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            violations.append(f"entry[{idx}]:not_object")
+            continue
+        tid = str(item.get("test") or item.get("id") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        owner = str(item.get("owner") or "").strip()
+        exp_raw = str(item.get("expires_utc") or "").strip()
+        if not tid:
+            violations.append(f"entry[{idx}]:missing_test_id")
+        if not reason:
+            violations.append(f"{tid or f'entry[{idx}]'}:missing_reason")
+        if not owner:
+            violations.append(f"{tid or f'entry[{idx}]'}:missing_owner")
+        if not exp_raw:
+            violations.append(f"{tid or f'entry[{idx}]'}:missing_expires_utc")
+        else:
+            try:
+                iso = exp_raw[:-1] + "+00:00" if exp_raw.endswith("Z") else exp_raw
+                exp_dt = dt.datetime.fromisoformat(iso)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=dt.timezone.utc)
+                if exp_dt.astimezone(dt.timezone.utc) <= now:
+                    violations.append(f"{tid or f'entry[{idx}]'}:expired({exp_raw})")
+            except ValueError:
+                violations.append(f"{tid or f'entry[{idx}]'}:bad_expires_utc({exp_raw})")
+    return (len(violations) == 0), violations
 
 
 def _normalize_pattern(raw: str) -> str:
@@ -338,6 +544,7 @@ def _compute_receipt_id(
     coverage: list[str] | None = None,
     oracle_digest: str = "",
     oracle_exit: int | None = None,
+    audit_class: str = "code",
 ) -> str:
     canonical: dict[str, Any] = {
         "name": name,
@@ -347,6 +554,8 @@ def _compute_receipt_id(
         "excludes": sorted(excludes),
         "files": [[k, file_hashes[k]] for k in sorted(file_hashes)],
     }
+    if audit_class and audit_class != "code":
+        canonical["class"] = audit_class
     if coverage:
         canonical["coverage"] = sorted(coverage)
     if oracle_digest or oracle_exit is not None:
@@ -510,6 +719,7 @@ def record_audit(
     root: str | Path = ".",
     audits_path: str | Path | None = None,
     tier: int = 3,
+    audit_class: str = "code",
     verdict: str = "PASS",
     excludes: list[str] | None = None,
     note: str = "",
@@ -520,16 +730,26 @@ def record_audit(
     oracle_exit: int | None = None,
     oracle_digest: str = "",
     coverage: list[str] | None = None,
+    council_receipt: str = "",
+    quorum_receipts_path: str | Path | None = None,
+    skip_ledger: str | Path | None = None,
     require_oracle: bool = True,
 ) -> dict[str, Any]:
     """Record a content-addressed, oracle-bound audit receipt over explicit files and/or relative globs.
 
-    Fail-closed policy: requesting `verdict="PASS"` when `require_oracle=True` (default) without verified
-    oracle proof (`exit_code == 0` with `--run-oracle` or `--oracle-cmd`/`--oracle-digest`) automatically
-    downgrades the stored verdict to `UNVERIFIED`.
+    Fail-closed anti-gaming policy (`require_oracle=True`, default):
+    - Only an actually executed oracle (`--run-oracle`, `executed=True`, `exit_code == 0`) produces
+      `oracle_verified=True` and `PASS`; declared-only (`executed=False`) proof is downgraded to `UNVERIFIED`.
+    - `audit_class="code"` rejects doc-only (`*.md`/`*.txt`/`*.rst`) `--inputs` for `PASS`.
+    - Doc-only `--inputs` with inline code-eval (`python -c`/`node -e`/`bash -c`) oracles are flagged as
+      `self_attested` and downgraded to `UNVERIFIED` (blocks tautological self-report checks).
+    - Tier 3 `PASS` requires at least one `--coverage` axis.
+    - Optional `--council-receipt` must verify as `quorum_met=True` over `mcp-stdio` transport.
+    - Optional `--skip-ledger` fails closed to `FAIL` if any skip lacks owner/reason or has expired.
     """
     clean_name = _validate_name(name)
     clean_tier = _validate_tier(tier)
+    clean_class = _validate_audit_class(audit_class)
     clean_verdict = _validate_verdict(verdict)
     if not inputs:
         raise ValueError("At least one input file or glob pattern is required.")
@@ -569,10 +789,27 @@ def record_audit(
             "executed": False,
         }
 
+    council_info: dict[str, Any] | None = None
+    if str(council_receipt or "").strip():
+        c_ok, c_detail = _verify_council_receipt(council_receipt, receipts_path=quorum_receipts_path)
+        council_info = {"id": str(council_receipt).strip(), "verified": c_ok, "detail": c_detail}
+
+    skip_ledger_info: dict[str, Any] | None = None
+    if skip_ledger is not None and str(skip_ledger).strip():
+        sl_ok, sl_viol = _validate_skip_ledger(skip_ledger, root_p)
+        skip_ledger_info = {
+            "path": redact_text(str(skip_ledger).strip()),
+            "ok": sl_ok,
+            "violations": sl_viol[:20],
+        }
+
     requested_verdict = clean_verdict
     unverified_reason = ""
     if oracle_info is not None and oracle_info.get("exit_code") not in (None, 0):
         # A failing oracle can never produce PASS or UNVERIFIED.
+        clean_verdict = "FAIL"
+    if skip_ledger_info is not None and not skip_ledger_info["ok"]:
+        # Expired or unowned skips fail closed.
         clean_verdict = "FAIL"
 
     has_executed_proof = bool(
@@ -589,11 +826,36 @@ def record_audit(
         and oracle_info.get("cmd")
         and _DIGEST_RE.match(declared_digest)
     )
-    has_oracle_proof = has_executed_proof or has_declared_proof
-    oracle_proof_mode = "executed" if has_executed_proof else ("declared" if has_declared_proof else "none")
-    if clean_verdict == "PASS" and require_oracle and not has_oracle_proof:
-        clean_verdict = "UNVERIFIED"
-        unverified_reason = "missing_oracle_digest" if (oracle_info is not None and oracle_info.get("exit_code") == 0) else "missing_oracle_proof"
+    doc_only_inputs = _all_doc_files(matched)
+    inline_doc_oracle = bool(has_executed_proof and doc_only_inputs and _is_inline_eval_cmd(oracle_cmd, root_p=root_p))
+    oracle_verified = has_executed_proof and not inline_doc_oracle
+    oracle_proof_mode = (
+        "self_attested"
+        if inline_doc_oracle
+        else ("executed" if has_executed_proof else ("declared" if has_declared_proof else "none"))
+    )
+
+    if clean_verdict == "PASS" and require_oracle:
+        if not has_executed_proof:
+            clean_verdict = "UNVERIFIED"
+            if has_declared_proof:
+                unverified_reason = "unexecuted_declared_oracle"
+            elif oracle_info is not None and oracle_info.get("exit_code") == 0:
+                unverified_reason = "missing_oracle_digest"
+            else:
+                unverified_reason = "missing_oracle_proof"
+        elif clean_class == "code" and doc_only_inputs:
+            clean_verdict = "UNVERIFIED"
+            unverified_reason = "md_only_code_inputs"
+        elif inline_doc_oracle:
+            clean_verdict = "UNVERIFIED"
+            unverified_reason = "self_attested_inline_doc_oracle"
+        elif clean_tier == 3 and not norm_coverage:
+            clean_verdict = "UNVERIFIED"
+            unverified_reason = "missing_tier3_coverage"
+        elif council_info is not None and not council_info["verified"]:
+            clean_verdict = "UNVERIFIED"
+            unverified_reason = f"council_receipt_{council_info['detail']}"
 
     receipt_id = _compute_receipt_id(
         name=clean_name,
@@ -605,13 +867,15 @@ def record_audit(
         coverage=norm_coverage,
         oracle_digest=str((oracle_info or {}).get("digest") or ""),
         oracle_exit=(oracle_info or {}).get("exit_code"),
+        audit_class=clean_class,
     )
     receipt: dict[str, Any] = {
         "receipt_id": receipt_id,
         "name": clean_name,
         "tier": clean_tier,
+        "audit_class": clean_class,
         "verdict": clean_verdict,
-        "oracle_verified": has_oracle_proof,
+        "oracle_verified": oracle_verified,
         "oracle_proof_mode": oracle_proof_mode,
         "inputs": norm_inputs,
         "excludes": norm_excludes,
@@ -625,6 +889,10 @@ def record_audit(
         receipt["oracle"] = oracle_info
     if norm_coverage:
         receipt["coverage"] = norm_coverage
+    if council_info is not None:
+        receipt["council_receipt"] = council_info
+    if skip_ledger_info is not None:
+        receipt["skip_ledger"] = skip_ledger_info
     if unverified_reason:
         receipt["requested_verdict"] = requested_verdict
         receipt["unverified_reason"] = unverified_reason
@@ -641,6 +909,7 @@ def remove_audit(
     *,
     root: str | Path = ".",
     audits_path: str | Path | None = None,
+    reason: str = "",
 ) -> bool:
     clean_name = _validate_name(name)
     _root_p, store_p = resolve_audits_path(root, audits_path)
@@ -650,6 +919,20 @@ def remove_audit(
         data = load_audits(store_p)
         if clean_name not in data["audits"]:
             return False
+        prior = data["audits"][clean_name]
+        if not isinstance(prior, dict):
+            prior = {}
+        if not isinstance(data.get("tombstones"), list):
+            data["tombstones"] = []
+        data["tombstones"].append({
+            "name": clean_name,
+            "receipt_id": str(prior.get("receipt_id") or ""),
+            "tier": prior.get("tier"),
+            "verdict": str(prior.get("verdict") or ""),
+            "recorded_utc": str(prior.get("recorded_utc") or ""),
+            "removed_utc": _now_utc(),
+            "reason": redact_text(" ".join(str(reason or "").split()))[:200],
+        })
         del data["audits"][clean_name]
         _save_unlocked(store_p, data)
     return True

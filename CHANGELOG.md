@@ -2,6 +2,16 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.11.0] - 2026-12-25
+
+- **Fail-closed anti-gaming receipts (`askit audit record|remove`):**
+  - Removed unexecuted `--oracle-cmd`/`--oracle-digest` (`declared`) proof from `oracle_verified=True` — only an actually executed `--run-oracle` (`exit_code == 0`) yields `PASS`; declared-only receipts downgrade cleanly to `UNVERIFIED` (`unexecuted_declared_oracle`).
+  - Added typed `--class code|design|ops` (default `code`): rejects doc-only (`*.md`/`*.txt`/`*.rst`) `--inputs` for `code` `PASS` (`md_only_code_inputs`), and marks inline code-eval (`python -c`/`node -e`/`bash -c`) over doc-only inputs as `self_attested` (`self_attested_inline_doc_oracle`).
+  - Made `--coverage` mandatory for Tier 3 `PASS` (`missing_tier3_coverage`), recorded append-only `tombstones` on `askit audit remove [--reason ...]`, added `--council-receipt <q_...>` verification against Bifrost's append-only quorum receipts (`quorum_met=true` + `transport=mcp-stdio`), and added fail-closed `--skip-ledger <path>` validation (owner, reason, future `expires_utc`).
+- **Non-nagging human authority protection (`askit pin`):** fixed the `authority=""` → `"human"` fallback bug in `ledger.py`, transparently downgrading non-interactive agent `--authority human` claims to `authority="agent"` with `claimed_authority="human"` (zero workflow stall/nagging), while making existing `authority="human"` pins immutable to unattested agent writes/deletes.
+- **Data-driven MCP parity & advisory observability:** replaced hardcoded `node_repl` filtering in `hooks.py` with `ASKIT_MCP_PARITY_IGNORE`, added `gigacode` and `ASKIT_ANTIGRAVITY_MCP_CONFIG` discovery, added `systemd` backup-timer and audit/pin hygiene checks to `askit doctor`, and added `>240K` subagent context advisories to `askit metrics`.
+- **Adversarial anti-gaming test suite:** added `tests/test_anti_gaming.py` and repo-root import bootstrap so `unittest discover` runs cleanly from any working directory.
+
 ## [1.10.1] - 2026-12-24
 
 - **Git/workspace-root resolution for `.ai/ledger.json` and `.ai/audits.json`:** added `find_workspace_root()`, `resolve_default_ledger_path()`, and `is_ephemeral_session_dir()` so `askit pin`, `askit ledger`, `askit brief`, and `askit prompt-hook` resolve from the nearest git/workspace root even when invoked from subdirectories (and read `ASKIT_LEDGER_PATH` dynamically). Emits a non-blocking `stderr` warning if `pin add` / `ledger add` falls back to an ephemeral brain/temp directory outside any git repo.
