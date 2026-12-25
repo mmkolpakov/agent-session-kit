@@ -208,35 +208,61 @@ def _all_doc_files(relpaths: list[str]) -> bool:
 def _verify_council_receipt(
     receipt_id: str,
     receipts_path: str | Path | None = None,
+    *,
+    root: str | Path | None = None,
 ) -> tuple[bool, str]:
-    """Verify a server-issued Bifrost compare_models receipt_id against the local append-only JSONL log."""
+    """Verify a quorum receipt_id across `.agent/receipts/*.jsonl` (receipt/v1) and optional legacy JSONL store."""
     rid = str(receipt_id or "").strip()
     if not _RECEIPT_ID_RE.match(rid):
         return False, "invalid_format"
-    store = Path(os.path.expanduser(str(receipts_path or os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", DEFAULT_QUORUM_RECEIPTS_PATH))))
-    if not store.is_file():
+    candidates: list[Path] = []
+    if receipts_path:
+        candidates.append(Path(os.path.expanduser(str(receipts_path))))
+    else:
+        if root is not None:
+            rdir = Path(os.path.expanduser(str(root))).resolve() / ".agent" / "receipts"
+            if rdir.is_dir():
+                candidates.extend(sorted(rdir.glob("*.jsonl")))
+        env_paths = os.environ.get("AEK_RECEIPTS_PATHS", "").strip()
+        for part in env_paths.split(os.pathsep):
+            if part.strip():
+                candidates.append(Path(os.path.expanduser(part.strip())))
+        candidates.append(
+            Path(os.path.expanduser(os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", DEFAULT_QUORUM_RECEIPTS_PATH)))
+        )
+
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
         return False, "store_missing"
     matched: dict[str, Any] | None = None
-    try:
-        with store.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(rec, dict) and rec.get("receipt_id") == rid:
-                    matched = rec
-    except OSError:
-        return False, "store_unreadable"
+    unreadable = False
+    for store in existing:
+        try:
+            with store.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("receipt_id") == rid:
+                        matched = rec
+        except OSError:
+            unreadable = True
+        if matched is not None:
+            break
     if matched is None:
-        return False, "not_found"
-    if matched.get("quorum_met") is not True:
+        return False, "store_unreadable" if unreadable else "not_found"
+    q_obj = matched.get("quorum") if isinstance(matched.get("quorum"), dict) else {}
+    q_met = q_obj.get("quorum_met") if "quorum_met" in q_obj else matched.get("quorum_met")
+    if q_met is not True:
         return False, "quorum_not_met"
-    transport = str(matched.get("transport") or "").strip().lower()
-    if transport != "mcp-stdio":
+    prod_obj = matched.get("producer") if isinstance(matched.get("producer"), dict) else {}
+    raw_tr = prod_obj.get("transport") if "transport" in prod_obj else matched.get("transport")
+    transport = str(raw_tr or "").strip().lower()
+    if transport not in ("mcp-stdio", "mcp-http"):
         return False, f"untrusted_transport:{transport or 'unknown'}"
     return True, "verified"
 
@@ -848,7 +874,7 @@ def record_audit(
 
     council_info: dict[str, Any] | None = None
     if str(council_receipt or "").strip():
-        c_ok, c_detail = _verify_council_receipt(council_receipt, receipts_path=quorum_receipts_path)
+        c_ok, c_detail = _verify_council_receipt(council_receipt, receipts_path=quorum_receipts_path, root=root_p)
         council_info = {"id": str(council_receipt).strip(), "verified": c_ok, "detail": c_detail}
 
     skip_ledger_info: dict[str, Any] | None = None
@@ -1505,3 +1531,25 @@ def format_hook_audit_hint(
     if rem > 0 and len(out) + len(f" (+{rem})") <= max_chars:
         out += f" (+{rem})"
     return out
+
+
+def prune_legacy_audits(
+    *,
+    root: str | Path = ".",
+    audits_path: str | Path | None = None,
+    reason: str = "archived legacy pre-v1.11 receipt",
+    dry_run: bool = False,
+) -> list[str]:
+    """Archive all LEGACY receipts into append-only `tombstones` in one atomic pass."""
+    root_p, store_p = resolve_audits_path(root, audits_path)
+    if not store_p.is_file():
+        return []
+    checked = check_audits(root=root_p, audits_path=store_p, fast_hook=False)
+    legacy_names = [str(r["name"]) for r in checked if r.get("status") == "LEGACY"]
+    if not legacy_names or dry_run:
+        return legacy_names
+    pruned: list[str] = []
+    for nm in legacy_names:
+        if remove_audit(nm, root=root_p, audits_path=store_p, reason=reason):
+            pruned.append(nm)
+    return pruned

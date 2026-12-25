@@ -575,6 +575,71 @@ class TestAntiGamingAndAdversarialReplay(unittest.TestCase):
             self.assertIn("stale_cache=1", idx)
             self.assertIn("[STALE-CACHE]", idx)
 
+    def test_receipt_v1_discovery_prune_legacy_and_dag_boundary(self) -> None:
+        import ast, hashlib
+        from agent_session_kit.audit import _compute_receipt_id, check_audits, prune_legacy_audits
+
+        # 1) DAG import boundary: zero imports of bifrost*
+        pkg_dir = Path(__file__).resolve().parent.parent / "agent_session_kit"
+        for py in sorted(pkg_dir.glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(alias.name.startswith("bifrost"))
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(node.module.startswith("bifrost"))
+
+        # 2) Self-describing receipt/v1 under .agent/receipts/*.jsonl (including mcp-http) + prune-legacy
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("x = 2\n", encoding="utf-8")
+            rdir = root / ".agent" / "receipts"
+            rdir.mkdir(parents=True)
+            (rdir / "bifrost-quorum.jsonl").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "receipt_id": "q_9999eeee8888",
+                    "kind": "quorum",
+                    "recorded_utc": "2026-12-25T11:00:00Z",
+                    "producer": {"id": "bifrost-agent-kit", "version": "1.12.0", "transport": "mcp-http"},
+                    "quorum": {"status": "COMPLETE", "quorum_met": True, "succeeded": 2, "total": 2, "min_quorum": 2},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rec = record_audit(
+                "v1-http-ok",
+                ["app.py"],
+                root=root,
+                tier=3,
+                verdict="PASS",
+                oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                run_oracle=True,
+                coverage=["unit"],
+                council_receipt="q_9999eeee8888",
+            )
+            self.assertEqual(rec["verdict"], "PASS")
+            self.assertTrue(rec["council_receipt"]["verified"])
+
+            # Add one LEGACY receipt and archive it via prune-legacy
+            h = hashlib.sha256((root / "app.py").read_bytes()).hexdigest()
+            af = root / ".ai" / "audits.json"
+            data = json.loads(af.read_text(encoding="utf-8"))
+            leg_rid = _compute_receipt_id(
+                name="old-leg", tier=3, verdict="PASS", inputs=["app.py"], excludes=[],
+                file_hashes={"app.py": h}, coverage=[], oracle_digest="", oracle_exit=0, audit_class="code",
+            )
+            data["audits"]["old-leg"] = {
+                "receipt_id": leg_rid, "name": "old-leg", "tier": 3, "verdict": "PASS",
+                "inputs": ["app.py"], "files": {"app.py": h}, "recorded_utc": "2026-12-24T20:00:00Z",
+                "oracle": {"cmd": "pytest", "exit_code": 0, "executed": False},
+            }
+            af.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(prune_legacy_audits(root=root, dry_run=True), ["old-leg"])
+            self.assertEqual(cli_main(["audit", "--root", str(root), "prune-legacy"]), 0)
+            res = check_audits(root=root)
+            self.assertEqual([r["name"] for r in res], ["v1-http-ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

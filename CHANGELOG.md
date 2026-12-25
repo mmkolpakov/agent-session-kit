@@ -2,6 +2,13 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.13.0] - 2026-12-25
+
+- **3-repo unidirectional DAG alignment with `agent-evidence-kit` (`aek`) and `receipt/v1`:**
+  - Upgraded `_verify_council_receipt` in `audit.py` to discover and verify self-describing `receipt/v1` records under `.agent/receipts/*.jsonl` (accepting both `mcp-stdio` and `mcp-http` transports) before falling back to legacy `~/.cache/bifrost/quorum-receipts.jsonl`.
+  - Added `askit audit prune-legacy [--dry-run] [--reason ...]` to archive all pre-v1.11 `LEGACY` receipts into append-only `tombstones` in one pass.
+  - Added `CONTRIBUTING.md` documenting the Context Plane boundary and anti-harness-creep rules, plus CI AST import-boundary test guaranteeing zero imports of `bifrost*`.
+
 ## [1.12.0] - 2026-12-25
 
 - **Fail-closed read-path receipt validation & hook gate (`askit audit check`, `askit prompt-hook`):**

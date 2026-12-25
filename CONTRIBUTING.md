@@ -1,20 +1,15 @@
-# Contributing
+# Contributing & Anti-Harness-Creep Guardrail
 
-Thank you for contributing to `agent-session-kit`.
+`agent-session-kit` (`askit`) is the **Context & Session Portability Plane** in a 3-repo unidirectional DAG:
 
-## Ground rules
+- **`agent-session-kit`** (this repo): portable session pack/restore, incremental redacted Markdown archive, cross-agent L3 conversion, and author/blind handoffs. Existing `askit audit|ledger|pin|notice|brief` commands remain supported as backwards-compatible surfaces aligned with `agent-evidence-kit` (`aek`).
+- **`agent-evidence-kit`** (leaf): standalone offline evidence, claim ledger, stateless native hooks, and SARIF/in-toto CI verification (`schemas/v1/`).
+- **`bifrost-agent-kit`**: model access and multi-family quorum deliberation (`compare_models`) emitting `receipt/v1` JSONL files.
 
-- Keep the core package **zero-dependency** (Python 3.10+ standard library only).
-- Never commit real user transcripts, private keys, or API tokens. All tests must use synthetic fixtures.
-- New agent adapters belong in `agent_session_kit/adapters.py` with an explicit `ASKIT_<AGENT>_DIR` environment override and unit tests in `tests/test_kit.py`.
+## Non-Negotiable Boundaries
 
-## Running checks locally
+Pull requests introducing any of the following are **rejected by default**:
 
-```bash
-python3 -W error -m unittest discover -s tests -v
-bash -n install.sh
-```
-
-## Bug reports
-
-When opening an issue, include your Python version, target CLI version, and a minimal synthetic JSONL snippet reproducing the issue. Do not attach raw session transcripts.
+1. **No sibling repo imports:** never import `bifrost*` or call LLM providers directly. Cross-repo interoperability uses versioned `.agent/receipts/*.jsonl` data files only.
+2. **No agent execution loop or scheduler:** convergence tracking (`cycle` is deprecated), retries, and task orchestration belong to the host harness.
+3. **Zero routine human delegation:** operational verification and pinning must stay autonomous behind machine oracles.

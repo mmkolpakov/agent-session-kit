@@ -29,6 +29,7 @@ from .audit import (
     check_audits,
     format_audit_report,
     load_audits,
+    prune_legacy_audits,
     record_audit,
     remove_audit,
     resolve_audits_path,
@@ -240,6 +241,22 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             print(f"Audit `{args.name}` not found.", file=sys.stderr)
             return 1
         print(f"Removed audit `{args.name}` (tombstone recorded).")
+        return 0
+
+    if cmd == "prune-legacy":
+        pruned = prune_legacy_audits(
+            root=args.root,
+            audits_path=args.file,
+            reason=args.reason or "archived legacy pre-v1.11 receipt",
+            dry_run=args.dry_run,
+        )
+        if args.json:
+            print(json.dumps({"dry_run": args.dry_run, "pruned": pruned}, indent=2, ensure_ascii=False))
+        elif not pruned:
+            print("No LEGACY receipts found.")
+        else:
+            verb = "Would archive" if args.dry_run else "Archived"
+            print(f"{verb} {len(pruned)} LEGACY receipt(s) into tombstones: {', '.join(pruned[:10])}" + ("..." if len(pruned) > 10 else ""))
         return 0
 
     raise ValueError(f"Unknown audit subcommand: {cmd}")
@@ -1031,6 +1048,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_arm.add_argument("name", help="Audit name to delete.")
     p_arm.add_argument("--reason", default="", help="Optional reason stored in the tombstone.")
     p_arm.set_defaults(func=_cmd_audit)
+
+    p_apl = au_sub.add_parser("prune-legacy", help="Archive all LEGACY pre-v1.11 receipts into tombstones in one pass.")
+    p_apl.add_argument("--reason", default="archived legacy pre-v1.11 receipt", help="Optional tombstone reason.")
+    p_apl.add_argument("--dry-run", action="store_true", help="List LEGACY receipts without archiving.")
+    p_apl.add_argument("--json", action="store_true")
+    p_apl.set_defaults(func=_cmd_audit)
 
     p_ih = sub.add_parser(
         "install-hooks",
