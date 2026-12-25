@@ -554,6 +554,14 @@ def _backup_file(path: Path) -> Path | None:
 
 
 def _default_askit_bin() -> str:
+    for env_key in ("ASKIT_BIN_DIR", "AGENT_BIN_DIR"):
+        bdir = os.environ.get(env_key, "").strip()
+        if bdir:
+            return os.path.abspath(os.path.join(os.path.expanduser(bdir), "askit"))
+    for pfx_key in ("ASKIT_PREFIX", "PREFIX"):
+        pfx = os.environ.get(pfx_key, "").strip()
+        if pfx:
+            return os.path.abspath(os.path.join(os.path.expanduser(pfx), "bin", "askit"))
     found = shutil.which("askit")
     if found:
         return os.path.abspath(found)

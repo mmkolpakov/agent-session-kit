@@ -2,24 +2,33 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_DIR="${HOME}/.local/bin"
-SYSTEMD_DIR="${HOME}/.config/systemd/user"
+PREFIX_DIR="${ASKIT_PREFIX:-${PREFIX:-$HOME/.local}}"
+BIN_DIR="${ASKIT_BIN_DIR:-${AGENT_BIN_DIR:-$PREFIX_DIR/bin}}"
+SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 INSTALL_TIMER=0
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [--with-systemd]
+Usage: ./install.sh [--prefix <dir>] [--with-systemd]
 
-Installs `agent-session-kit` (and short alias `askit`) into ~/.local/bin
+Installs `agent-session-kit` (and short alias `askit`) into $PREFIX/bin
+(default: ~/.local/bin, or $ASKIT_PREFIX / $PREFIX / $ASKIT_BIN_DIR)
 using the local checkout with zero external dependencies (Python >= 3.10).
 
 Options:
+  --prefix <dir>   Install prefix (sets BIN_DIR=<dir>/bin, e.g. --prefix "$WORK/.local").
   --with-systemd   Install user systemd service + 12h backup timer templates.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --prefix)
+      [[ $# -ge 2 ]] || { echo "--prefix requires a path" >&2; exit 1; }
+      PREFIX_DIR="$2"
+      BIN_DIR="$PREFIX_DIR/bin"
+      shift 2
+      ;;
     --with-systemd) INSTALL_TIMER=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;

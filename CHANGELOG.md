@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.15.0] - 2026-12-25
+
+- **Portable `PREFIX` / `ASKIT_BIN_DIR` relocation (`install.sh`, `hooks.py`):** supports `./install.sh --prefix <dir>` (and `PREFIX` / `ASKIT_PREFIX` / `ASKIT_BIN_DIR` / `AGENT_BIN_DIR`) for locked-down or non-executable `$HOME` workstations; `_default_askit_bin()` resolves from `ASKIT_BIN_DIR` / `AGENT_BIN_DIR` / `PREFIX` / `PATH` before falling back to `~/.local/bin/askit`.
+- **Optional `ASKIT_NO_GIT_HOOK=1` (`archive.py`, `cli.py`):** allows skipping executable `.git/hooks/pre-commit` installation inside restricted archive directories where user-space scripts cannot execute.
+
 ## [1.14.1] - 2026-12-25
 
 - **`ENV_MISSING` decision in `askit cycle record` (`cycle.py`, `cli.py`):** distinguishes missing runtime dependencies (`--env-missing` or conservative auto-detection on `ModuleNotFoundError: No module named`, `command not found`, `AgentSetupTimeoutError`) from solver regressions so post-exit verification loops skip pointless repair turns without tripping sticky `EXCEPTION` halts.

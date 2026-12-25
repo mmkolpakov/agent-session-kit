@@ -666,8 +666,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  - permissions: {oct(mode)} -> {perm_ok}")
 
     hook = os.path.join(repo_dir, ".git", "hooks", "pre-commit")
-    hook_ok = os.path.isfile(hook) and os.access(hook, os.X_OK)
-    print(f"  - pre-commit secret hook: {'OK' if hook_ok else 'MISSING'}")
+    if os.environ.get("ASKIT_NO_GIT_HOOK", "").strip().lower() in ("1", "true", "yes"):
+        print("  - pre-commit secret hook: DISABLED (ASKIT_NO_GIT_HOOK=1)")
+    else:
+        hook_ok = os.path.isfile(hook) and os.access(hook, os.X_OK)
+        print(f"  - pre-commit secret hook: {'OK' if hook_ok else 'MISSING'}")
 
     if os.path.isdir(os.path.join(repo_dir, ".git")):
         remotes = subprocess.run(

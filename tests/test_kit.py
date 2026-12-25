@@ -2526,6 +2526,30 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertIn("No custom emulators", brief)
             self.assertIn("sub-check (UNVERIFIED)", brief)
 
+    def test_prefix_bin_resolution_and_no_git_hook_opt_out(self) -> None:
+        from unittest import mock
+        from agent_session_kit.hooks import _default_askit_bin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_bin = os.path.join(tmp, "work", "bin")
+            with mock.patch.dict(os.environ, {"ASKIT_BIN_DIR": custom_bin}, clear=False):
+                self.assertEqual(_default_askit_bin(), os.path.abspath(os.path.join(custom_bin, "askit")))
+            with mock.patch.dict(os.environ, {"AGENT_BIN_DIR": custom_bin}, clear=False):
+                os.environ.pop("ASKIT_BIN_DIR", None)
+                self.assertEqual(_default_askit_bin(), os.path.abspath(os.path.join(custom_bin, "askit")))
+            custom_prefix = os.path.join(tmp, "work", ".local")
+            with mock.patch.dict(os.environ, {"PREFIX": custom_prefix}, clear=False):
+                for k in ("ASKIT_BIN_DIR", "AGENT_BIN_DIR", "ASKIT_PREFIX"):
+                    os.environ.pop(k, None)
+                self.assertEqual(_default_askit_bin(), os.path.abspath(os.path.join(custom_prefix, "bin", "askit")))
+
+            # ASKIT_NO_GIT_HOOK=1 skips installing .git/hooks/pre-commit in archive repo
+            roots = SyntheticFixturesMixin()._create_roots(tmp)
+            arch = os.path.join(tmp, "arch_nohook")
+            with mock.patch.dict(os.environ, {"ASKIT_NO_GIT_HOOK": "1"}, clear=False):
+                run_backup(arch, roots=roots, push=False)
+            self.assertFalse(os.path.exists(os.path.join(arch, ".git", "hooks", "pre-commit")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,7 +107,8 @@ def ensure_archive_repo(repo_dir: str) -> None:
             env=GIT_ENV,
             check=False,
         )
-    install_pre_commit_hook(repo_dir, overwrite=False)
+    if os.environ.get("ASKIT_NO_GIT_HOOK", "").strip().lower() not in ("1", "true", "yes"):
+        install_pre_commit_hook(repo_dir, overwrite=False)
 
 
 def _sync_antigravity_artifacts(repo_dir: str, antigravity_dir: str) -> int:
