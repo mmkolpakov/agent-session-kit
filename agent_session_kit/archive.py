@@ -379,6 +379,8 @@ def search_archived_sessions(
 
 
 HANDOFF_VIEWS = ("author", "blind")
+_WORLD_SCOPE = "world_grounding"
+_DEFAULT_SCOPE = "author_internal"
 
 
 def _read_redacted_doc(path: str) -> tuple[str, str, str]:
@@ -391,6 +393,91 @@ def _read_redacted_doc(path: str) -> tuple[str, str, str]:
     digest = hashlib.sha256(raw).hexdigest()[:12]
     text = redact_text(raw.decode("utf-8", errors="replace")).strip()
     return os.path.basename(resolved), digest, text
+
+
+def _load_external_json(path: str) -> dict[str, Any]:
+    resolved = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(f"File not found: {resolved}")
+    with open(resolved, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def _check_external_world_grounding(entries: list[dict[str, Any]]) -> list[str]:
+    """Structural plane-isolation checks on external `aek` `.ai/ledger.json` world_grounding entries."""
+    by_id = {str(e.get("id") or ""): e for e in entries if isinstance(e, dict) and e.get("id")}
+    issues: list[str] = []
+    for e in entries:
+        if not isinstance(e, dict) or e.get("scope", _DEFAULT_SCOPE) != _WORLD_SCOPE:
+            continue
+        eid = str(e.get("id") or "?")
+        for dep in e.get("depends_on") or []:
+            parent = by_id.get(str(dep))
+            if parent and parent.get("scope", _DEFAULT_SCOPE) != _WORLD_SCOPE:
+                issues.append(f"{eid}: cross-plane depends_on {dep} (author_internal)")
+        if str(e.get("oracle_hash") or "").strip():
+            issues.append(f"{eid}: local oracle_hash in world_grounding scope")
+        if e.get("status", "ACTIVE") != "REFUTED" and not str(e.get("evidence") or "").strip():
+            issues.append(f"{eid}: missing external evidence provenance")
+    return issues
+
+
+def _render_external_ledger_md(data: dict[str, Any], *, scope: str | None = None, max_facts: int = 16) -> str:
+    """Read-only Markdown renderer for an external `aek` `.ai/ledger.json` file."""
+    entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+    if scope:
+        entries = [e for e in entries if e.get("scope", _DEFAULT_SCOPE) == scope]
+    active = [e for e in entries if e.get("status", "ACTIVE") != "REFUTED"]
+    refuted = [e for e in entries if e.get("status") == "REFUTED"]
+    lines: list[str] = []
+    invs = [i for i in (data.get("invariants") or []) if isinstance(i, dict) and i.get("active", True)]
+    if invs and scope != _WORLD_SCOPE:
+        lines.append("### Pinned Invariants")
+        for inv in invs[:10]:
+            lines.append(f"- [{inv.get('kind', 'NEVER')}:{inv.get('authority', 'agent')}] {redact_text(str(inv.get('rule') or ''))}")
+        lines.append("")
+    if active:
+        lines.append("### Grounded Facts")
+        for e in active[:max_facts]:
+            ev = f" — `{redact_text(str(e['evidence']))}`" if e.get("evidence") else ""
+            lines.append(f"- [{e.get('tier', 'VERIFIED')}] `{e.get('id', '?')}`: {redact_text(str(e.get('claim') or ''))}{ev}")
+        lines.append("")
+    if refuted:
+        lines.append("### Refuted (Do Not Re-Propose)")
+        for e in refuted[:max_facts]:
+            rsn = f" ({redact_text(str(e['reason']))})" if e.get("reason") else ""
+            lines.append(f"- [REFUTED] `{e.get('id', '?')}`: {redact_text(str(e.get('claim') or ''))}{rsn}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def _render_external_notices_md(path: str, *, limit: int = 8) -> str:
+    """Read-only Markdown renderer for an external `aek` `notices.json` file."""
+    resolved = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(resolved):
+        return ""
+    data = _load_external_json(resolved)
+    now = dt.datetime.now(dt.timezone.utc)
+    lines: list[str] = []
+    for rec in (data.get("notices") or []):
+        if not isinstance(rec, dict):
+            continue
+        exp = str(rec.get("expires_utc") or "").strip()
+        if exp:
+            try:
+                if dt.datetime.fromisoformat(exp.replace("Z", "+00:00")) <= now:
+                    continue
+            except ValueError:
+                pass
+        tag = str(rec.get("tag") or "observation").upper()
+        auth = str(rec.get("authority") or "agent")
+        msg = redact_text(str(rec.get("message") or "").strip())
+        if msg:
+            lines.append(f"- [{tag}:{auth}] {msg}")
+        if len(lines) >= limit:
+            break
+    return "\n".join(lines)
 
 
 def build_handoff_markdown(
@@ -420,27 +507,20 @@ def build_handoff_markdown(
                 "Cross-session notices cannot be attached to --view blind packs "
                 "(notices may leak Author Plane verdicts; use --view author instead)."
             )
-        from .ledger import (
-            WORLD_SCOPE,
-            check_world_grounding_structure,
-            format_rollover_index,
-            load_ledger,
-        )
-
         has_world_ledger = False
         world_ledger_md = ""
         detected_leaks: list[str] = []
         if ledger_path:
-            ldata = load_ledger(ledger_path)
-            all_entries = ldata.get("entries") or []
+            ldata = _load_external_json(ledger_path)
+            all_entries = [e for e in (ldata.get("entries") or []) if isinstance(e, dict)]
             world_active = [
                 e for e in all_entries
-                if e.get("scope") == WORLD_SCOPE and e.get("status") == "ACTIVE"
+                if e.get("scope", _DEFAULT_SCOPE) == _WORLD_SCOPE and e.get("status", "ACTIVE") == "ACTIVE"
             ]
             if world_active:
                 has_world_ledger = True
-                detected_leaks.extend(check_world_grounding_structure(all_entries))
-                world_ledger_md = format_rollover_index(ledger_path, scope=WORLD_SCOPE).rstrip()
+                detected_leaks.extend(_check_external_world_grounding(all_entries))
+                world_ledger_md = _render_external_ledger_md(ldata, scope=_WORLD_SCOPE)
         if not grounding_path and not has_world_ledger:
             raise ValueError(
                 "Blind handoff requires --grounding <file> or a --ledger containing at least one "
@@ -534,16 +614,17 @@ def build_handoff_markdown(
         "",
     ]
     if ledger_path:
-        from .ledger import format_rollover_index
-
-        brief.extend([
-            "## Grounded Fact & Refutation Ledger",
-            "",
-            format_rollover_index(ledger_path).rstrip(),
-            "",
-            "---",
-            "",
-        ])
+        ldata = _load_external_json(ledger_path)
+        l_md = _render_external_ledger_md(ldata)
+        if l_md:
+            brief.extend([
+                "## Grounded Fact & Refutation Ledger",
+                "",
+                l_md,
+                "",
+                "---",
+                "",
+            ])
     if grounding_path:
         g_name, g_hash, g_text = _read_redacted_doc(grounding_path)
         brief.extend([
@@ -555,9 +636,7 @@ def build_handoff_markdown(
             "",
         ])
     if notices_path:
-        from .notice import format_notices_markdown
-
-        n_md = format_notices_markdown(notices_path, limit=8).rstrip()
+        n_md = _render_external_notices_md(notices_path, limit=8).rstrip()
         if n_md:
             brief.extend([
                 "## Shared Cross-Session Notices",

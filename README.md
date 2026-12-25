@@ -86,11 +86,9 @@ Convert is lossy by nature: provider-signed thinking blocks, encrypted reasoning
 |---|---|
 | `pack` / `restore` | Lossless same-agent `.tar.gz` bundle with SHA-256 verification and path remapping |
 | `backup` / `list` / `search` | Redacted Markdown archive in a private local Git repository |
-| `handoff` | Compact cross-agent Markdown summary (also supports `--out -` piping to other CLIs) |
+| `handoff` | Compact cross-agent Markdown summary (`--view author|blind`, optional read-only `--ledger`/`--notices` JSON from `aek`, `--out -` piping) |
 | `convert` | Best-effort JSONL conversion across Codex, Claude Code, Qwen Code, and GigaCode |
-| `doctor` | Checks local session directories, archive permissions, and pre-commit secret hook |
-| `prompt-hook` / `install-hooks` | Optional 1-line `UserPromptSubmit` hook for Claude Code / Codex CLI ([docs/workflows.md](docs/workflows.md)) |
-| `ledger` / `cycle` / `audit` / `notice` / `metrics` | Optional structured-memory, audit-freshness, and multi-session helpers ([docs/workflows.md](docs/workflows.md)) |
+| `doctor` | Checks local session directories, archive permissions, pre-commit secret hook, and backup timer |
 
 Run `askit --help` or `askit <command> --help` for flags.
 
@@ -104,18 +102,21 @@ All default paths can be overridden with environment variables:
 - `ASKIT_QWEN_DIR` (`~/.qwen/projects`)
 - `ASKIT_GIGACODE_DIR` (`~/.gigacode/projects`)
 - `ASKIT_ARCHIVE_DIR` (`~/.local/share/ai-sessions-backup`; legacy alias `AI_SESSIONS_BACKUP_DIR` still supported)
-- Optional interop paths (gateway-agnostic): `AGENT_ROLES_PATH` (`~/.config/agent/roles.json`), `AGENT_MODEL_PROVIDER` (default `model_provider` when converting to Codex), and `AGENT_RECEIPTS_DIR` / `AGENT_STATE_HOME` (`~/.local/state/agent/receipts`) for verifying external `receipt/v1` council files.
+- `AGENT_MODEL_PROVIDER` (optional default `model_provider` when converting to Codex)
+- `ASKIT_NO_GIT_HOOK=1` (skip installing executable `.git/hooks/pre-commit` in restricted environments)
 
 ## Skills, examples, and companion repos
 
 - [skills/agent-sessions/SKILL.md](skills/agent-sessions/SKILL.md) — portable `agentskills.io` skill for `pack`/`restore`, `handoff`, and `convert`
 - [examples/blind-handoff-workflow.md](examples/blind-handoff-workflow.md) — cross-agent blind handoff & L3 conversion workflow recipe
-- [examples/harbor_arm_d_external_verifier.py](examples/harbor_arm_d_external_verifier.py) — reproducible Harbor 0.31+ external post-exit fresh-context verifier (`effort=low`, `PASS | ENV_MISSING | FAIL`, max 1 repair turn)
 - [docs/compatibility.md](docs/compatibility.md) — full support matrix, sidecar handling, and alternatives
-- [docs/workflows.md](docs/workflows.md) — optional `ledger`, blind review packs, `cycle`, `notice`, and `metrics`
 - [SECURITY.md](SECURITY.md) — threat model, redaction limits, and bundle encryption
 - [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
-- Companion projects: [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) (offline evidence leaf) and [bifrost-agent-kit](https://github.com/mmkolpakov/bifrost-agent-kit) (replaceable model gateway & council MCP). `agent-session-kit` has zero hard dependency on either.
+- Companion tools (zero coupling):
+  - [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) (`aek`) — offline evidence receipts, claim ledger, pins, notices, and SSH signing (previously duplicated here; removed in `v2.0.0`).
+  - [bifrost-agent-kit](https://github.com/mmkolpakov/bifrost-agent-kit) — model gateway, OAuth loopback broker, and council MCP.
+  - [agentsview](https://github.com/wesm/agentsview) — local SQLite/FTS5 web analytics UI for sessions (replaces `askit metrics`).
+  - [caliber (`caliber-labs/ai-setup`)](https://github.com/caliber-labs/ai-setup) — cross-agent hooks and instruction setup (replaces `askit install-hooks`).
 
 ## Tests
 

@@ -2,7 +2,7 @@
 
 `agent-session-kit` (`askit`) is the **Context & Session Portability Plane** in a 3-repo unidirectional DAG:
 
-- **`agent-session-kit`** (this repo): portable session pack/restore, incremental redacted Markdown archive, cross-agent L3 conversion, and author/blind handoffs. Existing `askit audit|ledger|pin|notice|brief` commands remain supported as backwards-compatible surfaces aligned with `agent-evidence-kit` (`aek`).
+- **`agent-session-kit`** (this repo): portable session pack/restore, incremental redacted Markdown archive, cross-agent L3 conversion, and author/blind handoffs (`pack`, `restore`, `backup`, `list`, `search`, `handoff`, `convert`, `doctor`). Evidence/audit/ledger/pin/notice/signing commands were removed in `v2.0.0` and belong exclusively in `agent-evidence-kit` (`aek`).
 - **`agent-evidence-kit`** (leaf): standalone offline evidence, claim ledger, stateless native hooks, and SARIF/in-toto CI verification (`schemas/v1/`).
 - **`bifrost-agent-kit`**: model access and multi-family quorum deliberation (`compare_models`) emitting `receipt/v1` JSONL files.
 

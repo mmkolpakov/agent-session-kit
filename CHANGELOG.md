@@ -2,6 +2,13 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.0.0] - 2026-12-26
+
+- **Breaking — strict single-responsibility trim (~66% code reduction):** removed duplicated evidence/verification modules and commodity wrappers so `agent-session-kit` focuses exclusively on cross-agent session portability (`pack`, `restore`, `backup`, `list`, `search`, `handoff`, `convert`, `doctor` across Antigravity, Codex CLI, Claude Code, Qwen Code CLI, and GigaCode CLI):
+  - Removed `audit.py`, `ledger.py`, `notice.py`, and `signing.py` (now owned exclusively by [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) `v0.5.0+`).
+  - Removed `hooks.py` (`prompt-hook` / `install-hooks`, superseded by `aek hook` and `caliber-labs/ai-setup`), `metrics.py` (superseded by `wesm/agentsview`), `cycle.py`, and `examples/harbor_arm_d_external_verifier.py`.
+- **Preserved interop without duplication (`archive.py`):** `askit handoff --ledger <path> --notices <path> --view author|blind [--strict-blind]` now renders external `aek` `.ai/ledger.json` and `notices.json` files read-only with structural blind plane isolation, with zero shared code or imports.
+
 ## [1.15.0] - 2026-12-25
 
 - **Portable `PREFIX` / `ASKIT_BIN_DIR` relocation (`install.sh`, `hooks.py`):** supports `./install.sh --prefix <dir>` (and `PREFIX` / `ASKIT_PREFIX` / `ASKIT_BIN_DIR` / `AGENT_BIN_DIR`) for locked-down or non-executable `$HOME` workstations; `_default_askit_bin()` resolves from `ASKIT_BIN_DIR` / `AGENT_BIN_DIR` / `PREFIX` / `PATH` before falling back to `~/.local/bin/askit`.
