@@ -75,7 +75,7 @@ def _emit_codex_records(
     ir: SessionIR,
     redact: bool,
     *,
-    model_provider: str = "bifrost",
+    model_provider: str | None = None,
     cli_version: str = CODEX_TARGET_CLI_VERSION,
     cwd_override: str | None = None,
 ) -> tuple[str, list[dict]]:
@@ -90,8 +90,13 @@ def _emit_codex_records(
         "cli_version": cli_version,
         "source": "exec",
     }
-    if model_provider:
-        meta_payload["model_provider"] = model_provider
+    eff_provider = (
+        model_provider
+        if model_provider is not None
+        else os.environ.get("AGENT_MODEL_PROVIDER", "").strip()
+    )
+    if eff_provider:
+        meta_payload["model_provider"] = eff_provider
     if ir.model:
         meta_payload["model"] = ir.model
 
@@ -214,7 +219,7 @@ def convert_session(
     *,
     redact: bool = False,
     max_turns: int | None = None,
-    model_provider: str = "bifrost",
+    model_provider: str | None = None,
     target_cwd: str | None = None,
     install: bool = False,
     target_home: str | None = None,
@@ -289,7 +294,10 @@ def convert_session(
             )
     else:
         session_id, records = _emit_codex_records(
-            ir, redact=redact, model_provider=model_provider.strip(), cwd_override=eff_cwd
+            ir,
+            redact=redact,
+            model_provider=model_provider.strip() if model_provider is not None else None,
+            cwd_override=eff_cwd,
         )
         now_utc = dt.datetime.now(dt.timezone.utc)
         fname = f"rollout-{now_utc.strftime('%Y-%m-%dT%H-%M-%S')}-{session_id}.jsonl"

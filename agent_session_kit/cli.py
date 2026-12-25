@@ -937,8 +937,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("--max-turns", type=int, default=None, help="Keep only the last N text turns.")
     p_cv.add_argument(
         "--model-provider",
-        default="bifrost",
-        help="Codex session_meta model_provider (default: 'bifrost'; pass '' to omit).",
+        default=None,
+        help="Optional Codex session_meta model_provider (defaults to $AGENT_MODEL_PROVIDER or omitted).",
     )
     p_cv.set_defaults(func=_cmd_convert)
 
@@ -950,7 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ph.add_argument("--cwd", default=None, help="Workspace directory (defaults to stdin hook JSON cwd or current dir).")
     p_ph.add_argument("--ledger", default=None, help="Explicit ledger JSON path (default: <cwd>/.ai/ledger.json if present).")
     p_ph.add_argument("--notices", default=None, help="Explicit notices JSON path (default: ASKIT_NOTICES_PATH).")
-    p_ph.add_argument("--roles", default=None, help="Explicit Bifrost roles.json path (default: ~/.config/bifrost/roles.json if present).")
+    p_ph.add_argument("--roles", default=None, help="Explicit abstract roles.json path (default: $AGENT_ROLES_PATH or ~/.config/agent/roles.json if present).")
     p_ph.add_argument("--audits", default=None, help=f"Explicit audits JSON path (default: <cwd>/{DEFAULT_AUDITS_REL} if present).")
     p_ph.add_argument("--max-chars", type=int, default=None, help=f"Max context characters (default: ASKIT_HOOK_MAX_CHARS or {DEFAULT_MAX_CHARS}).")
     p_ph.set_defaults(func=_cmd_prompt_hook)
@@ -1025,7 +1025,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--oracle-digest", default="", help="Pre-run oracle output/log SHA-256 digest.")
     p_ar.add_argument("--oracle-timeout", type=int, default=DEFAULT_ORACLE_TIMEOUT_S, help=f"Timeout in seconds for --run-oracle (default: {DEFAULT_ORACLE_TIMEOUT_S}).")
     p_ar.add_argument("--coverage", action="append", default=[], help="Verified coverage axes (comma-separated or repeatable; required for Tier 3 PASS).")
-    p_ar.add_argument("--council-receipt", default="", help="Optional Bifrost compare_models server receipt_id (q_...) to verify quorum & mcp-stdio transport.")
+    p_ar.add_argument("--council-receipt", default="", help="Optional model-council server receipt_id (q_...) to verify quorum & transport.")
     p_ar.add_argument("--skip-ledger", default=None, help="Optional skip-ledger.json path; expired or unowned skips force FAIL.")
     p_ar.add_argument("--snapshot-ts", default="", help="Optional explicit ISO-8601 UTC timestamp of external snapshot/mirror (or 'unknown'; takes priority over file mtime).")
     p_ar.add_argument("--max-input-age-hours", type=float, default=None, help="Optional max snapshot/input age in hours; exceeded or unknown age fails closed to STALE-CACHE / UNVERIFIED.")

@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.14.0] - 2026-12-25
+
+- **100% gateway-agnostic XDG neutrality:** removed all hardcoded `bifrost` defaults from `agent_session_kit/` (`convert.py` reads optional `--model-provider` / `$AGENT_MODEL_PROVIDER`; `hooks.py` reads `$AGENT_ROLES_PATH` / `~/.config/agent/roles.json`; `audit.py` reads `.agent/receipts/*.jsonl`, `$AGENT_RECEIPTS_DIR`, `$AGENT_STATE_HOME/receipts`, and `AEK_RECEIPTS_PATHS`). Enforced by a CI test verifying zero `bifrost` references across `agent_session_kit/*.py`.
+- **Self-contained session-portability skill & workflow guide:** added `skills/agent-sessions/SKILL.md` (`agentskills.io`) and `examples/blind-handoff-workflow.md` while keeping all bidirectional L1/L2/L3 session conversion features intact.
+
 ## [1.13.0] - 2026-12-25
 
 - **3-repo unidirectional DAG alignment with `agent-evidence-kit` (`aek`) and `receipt/v1`:**

@@ -41,9 +41,7 @@ AUDIT_VERDICTS = ("PASS", "FAIL", "DEFER", "UNVERIFIED")
 DEFAULT_ORACLE_TIMEOUT_S = 120
 MAX_ORACLE_TIMEOUT_S = 3600
 MAX_COVERAGE_AXES = 24
-DEFAULT_QUORUM_RECEIPTS_PATH = os.path.expanduser(
-    os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", "~/.cache/bifrost/quorum-receipts.jsonl")
-)
+DEFAULT_RECEIPTS_SUBPATH = ".local/state/agent/receipts"
 _DOC_EXTS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
 _INLINE_EVAL_BINS = frozenset({"python", "python3", "node", "sh", "bash", "zsh", "dash", "perl", "ruby"})
 _TRIVIAL_NOOP_BINS = frozenset({"true", "echo", "printf", ":"})
@@ -223,13 +221,22 @@ def _verify_council_receipt(
             rdir = Path(os.path.expanduser(str(root))).resolve() / ".agent" / "receipts"
             if rdir.is_dir():
                 candidates.extend(sorted(rdir.glob("*.jsonl")))
-        env_paths = os.environ.get("AEK_RECEIPTS_PATHS", "").strip()
+        env_paths = (os.environ.get("AEK_RECEIPTS_PATHS") or "").strip()
         for part in env_paths.split(os.pathsep):
             if part.strip():
                 candidates.append(Path(os.path.expanduser(part.strip())))
-        candidates.append(
-            Path(os.path.expanduser(os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", DEFAULT_QUORUM_RECEIPTS_PATH)))
-        )
+        state_dir_raw = os.environ.get("AGENT_RECEIPTS_DIR", "").strip()
+        if state_dir_raw:
+            sdir = Path(os.path.expanduser(state_dir_raw))
+        else:
+            st_home = os.environ.get("AGENT_STATE_HOME") or os.environ.get("XDG_STATE_HOME")
+            sdir = (
+                Path(os.path.expanduser(st_home)) / ("receipts" if os.environ.get("AGENT_STATE_HOME") else "agent/receipts")
+                if st_home
+                else Path.home() / DEFAULT_RECEIPTS_SUBPATH
+            )
+        if sdir.is_dir():
+            candidates.extend(sorted(sdir.glob("*.jsonl")))
 
     existing = [p for p in candidates if p.is_file()]
     if not existing:

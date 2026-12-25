@@ -104,14 +104,17 @@ All default paths can be overridden with environment variables:
 - `ASKIT_QWEN_DIR` (`~/.qwen/projects`)
 - `ASKIT_GIGACODE_DIR` (`~/.gigacode/projects`)
 - `ASKIT_ARCHIVE_DIR` (`~/.local/share/ai-sessions-backup`; legacy alias `AI_SESSIONS_BACKUP_DIR` still supported)
+- Optional interop paths (gateway-agnostic): `AGENT_ROLES_PATH` (`~/.config/agent/roles.json`), `AGENT_MODEL_PROVIDER` (default `model_provider` when converting to Codex), and `AGENT_RECEIPTS_DIR` / `AGENT_STATE_HOME` (`~/.local/state/agent/receipts`) for verifying external `receipt/v1` council files.
 
-## Documentation and companion repo
+## Skills, examples, and companion repos
 
+- [skills/agent-sessions/SKILL.md](skills/agent-sessions/SKILL.md) — portable `agentskills.io` skill for `pack`/`restore`, `handoff`, and `convert`
+- [examples/blind-handoff-workflow.md](examples/blind-handoff-workflow.md) — cross-agent blind handoff & L3 conversion workflow recipe
 - [docs/compatibility.md](docs/compatibility.md) — full support matrix, sidecar handling, and alternatives
 - [docs/workflows.md](docs/workflows.md) — optional `ledger`, blind review packs, `cycle`, `notice`, and `metrics`
 - [SECURITY.md](SECURITY.md) — threat model, redaction limits, and bundle encryption
 - [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
-- Companion project: [bifrost-agent-kit](https://github.com/mmkolpakov/bifrost-agent-kit) handles local gateway routing and model access. `agent-session-kit` has no dependency on it.
+- Companion projects: [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) (offline evidence leaf) and [bifrost-agent-kit](https://github.com/mmkolpakov/bifrost-agent-kit) (replaceable model gateway & council MCP). `agent-session-kit` has zero hard dependency on either.
 
 ## Tests
 

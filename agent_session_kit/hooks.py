@@ -5,7 +5,7 @@ Inspired by codegraph's front-load prompt hook pattern, adapted strictly to stdl
 - Injects at most one compact line (~420 chars) summarizing:
   1. Active workspace `.ai/ledger.json` rollover header (if present in cwd),
   2. Up to 2 active non-expired cross-session notices (preserving [UNTRUSTED-PEER] badges),
-  3. Configured Bifrost abstract role names (only if `~/.config/bifrost/roles.json` exists).
+  3. Configured abstract role names (only if `$AGENT_ROLES_PATH` or `~/.config/agent/roles.json` exists).
 - Always fail-safe: exits 0 silently on empty context or any error (never blocks user prompts).
 """
 
@@ -75,11 +75,19 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _read_roles_hint(roles_path: str | Path | None = None) -> str:
-    rp = (
-        Path(os.path.expanduser(str(roles_path)))
-        if roles_path
-        else Path(os.path.expanduser(os.environ.get("BIFROST_ROLES_PATH", "~/.config/bifrost/roles.json")))
-    )
+    if roles_path:
+        rp = Path(os.path.expanduser(str(roles_path)))
+    else:
+        env_r = os.environ.get("AGENT_ROLES_PATH", "").strip()
+        if env_r:
+            rp = Path(os.path.expanduser(env_r))
+        else:
+            cfg_home = os.environ.get("AGENT_CONFIG_HOME") or os.environ.get("XDG_CONFIG_HOME")
+            rp = (
+                Path(os.path.expanduser(cfg_home)) / ("roles.json" if os.environ.get("AGENT_CONFIG_HOME") else "agent/roles.json")
+                if cfg_home
+                else Path.home() / ".config" / "agent" / "roles.json"
+            )
     if not rp.is_file():
         return ""
     try:
@@ -203,7 +211,7 @@ def build_prompt_hook_context(
       1. Pinned active invariants (`pins: [NEVER] ...; [MUST] ...`)
       2. Stale/failing/unverified content-addressed audits (`audit:STALE/FAIL/UNVERIFIED(...)`)
       3. Active workspace ledger header
-      4. Configured Bifrost role names
+      4. Configured role names
       5. Active cross-session notices
     """
     eff_max = _effective_hook_max_chars(max_chars)

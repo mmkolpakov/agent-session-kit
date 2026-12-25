@@ -579,10 +579,17 @@ class TestAntiGamingAndAdversarialReplay(unittest.TestCase):
         import ast, hashlib
         from agent_session_kit.audit import _compute_receipt_id, check_audits, prune_legacy_audits
 
-        # 1) DAG import boundary: zero imports of bifrost*
+        # 1) DAG boundary: zero imports OR hardcoded references to 'bifrost' in agent_session_kit/*.py
+        import re
         pkg_dir = Path(__file__).resolve().parent.parent / "agent_session_kit"
         for py in sorted(pkg_dir.glob("*.py")):
-            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            txt = py.read_text(encoding="utf-8")
+            self.assertEqual(
+                re.findall(r"bifrost", txt, flags=re.IGNORECASE),
+                [],
+                f"Hardcoded 'bifrost' coupling found in {py.name}",
+            )
+            tree = ast.parse(txt, filename=str(py))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
