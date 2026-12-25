@@ -32,8 +32,10 @@ TIERS = ("OBSERVED", "VERIFIED", "TESTED", "PROVEN")
 TIER_RANK = {"OBSERVED": 0, "VERIFIED": 1, "TESTED": 2, "PROVEN": 3}
 PINNED_RANK = 2  # PROVEN and TESTED stay pinned across bounded rollover views
 VALID_STATUSES = ("ACTIVE", "REFUTED", "INVALIDATED")
-SOURCES = ("oracle", "human", "synthetic_audience")
+SOURCES = ("oracle", "human", "synthetic_audience", "stale_cache")
 SYNTHETIC_SOURCE = "synthetic_audience"
+STALE_CACHE_SOURCE = "stale_cache"
+_CAPPED_OBSERVED_SOURCES = frozenset({SYNTHETIC_SOURCE, STALE_CACHE_SOURCE})
 SCOPES = ("author_internal", "world_grounding")
 DEFAULT_SCOPE = "author_internal"
 WORLD_SCOPE = "world_grounding"
@@ -127,8 +129,8 @@ def check_world_grounding_structure(entries: list[dict[str, Any]]) -> list[str]:
         if e.get("scope", DEFAULT_SCOPE) != WORLD_SCOPE or e.get("status") != "ACTIVE":
             continue
         eid = str(e.get("id") or "?")
-        if e.get("source") == SYNTHETIC_SOURCE:
-            issues.append(f"ledger:{eid} has source={SYNTHETIC_SOURCE!r} (not allowed in {WORLD_SCOPE})")
+        if e.get("source") in _CAPPED_OBSERVED_SOURCES:
+            issues.append(f"ledger:{eid} has source={e.get('source')!r} (not allowed in {WORLD_SCOPE})")
         for dep in e.get("depends_on") or []:
             parent = by_id.get(dep)
             if parent is not None and parent.get("scope", DEFAULT_SCOPE) != WORLD_SCOPE:
@@ -227,9 +229,9 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
         if not isinstance(pf_raw, str) or pf_raw.strip().lower() not in SOURCES:
             raise ValueError(f"Corrupt ledger entry {eid!r} (invalid promoted_from {pf_raw!r}) in {path}")
         pf_norm = pf_raw.strip().lower()
-        if pf_norm == SYNTHETIC_SOURCE and src == SYNTHETIC_SOURCE:
+        if pf_norm in _CAPPED_OBSERVED_SOURCES and src in _CAPPED_OBSERVED_SOURCES:
             raise ValueError(
-                f"Corrupt ledger entry {eid!r} (promoted_from={SYNTHETIC_SOURCE!r} with unpromoted source) in {path}"
+                f"Corrupt ledger entry {eid!r} (promoted_from={pf_norm!r} with unpromoted source {src!r}) in {path}"
             )
     scope_raw = raw.get("scope")
     if "scope" in raw:
@@ -240,17 +242,17 @@ def _validate_entry(raw: Any, idx: int, path: Path) -> dict[str, Any]:
         scope = DEFAULT_SCOPE
     if scope not in SCOPES:
         raise ValueError(f"Corrupt ledger entry {eid!r} (invalid scope {scope_raw!r}) in {path}")
-    if src == SYNTHETIC_SOURCE and scope == WORLD_SCOPE:
+    if src in _CAPPED_OBSERVED_SOURCES and scope == WORLD_SCOPE:
         raise ValueError(
-            f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot populate scope={WORLD_SCOPE!r} in {path}"
+            f"Corrupt ledger entry {eid!r}: source={src!r} cannot populate scope={WORLD_SCOPE!r} in {path}"
         )
-    if src == SYNTHETIC_SOURCE and TIER_RANK[tier] > TIER_RANK["OBSERVED"]:
+    if src in _CAPPED_OBSERVED_SOURCES and TIER_RANK[tier] > TIER_RANK["OBSERVED"]:
         raise ValueError(
-            f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot exceed OBSERVED tier (got {tier!r}) in {path}"
+            f"Corrupt ledger entry {eid!r}: source={src!r} cannot exceed OBSERVED tier (got {tier!r}) in {path}"
         )
-    if src == SYNTHETIC_SOURCE and st == "REFUTED":
+    if src in _CAPPED_OBSERVED_SOURCES and st == "REFUTED":
         raise ValueError(
-            f"Corrupt ledger entry {eid!r}: source={SYNTHETIC_SOURCE!r} cannot hold REFUTED status in {path}"
+            f"Corrupt ledger entry {eid!r}: source={src!r} cannot hold REFUTED status in {path}"
         )
     norm = dict(raw)
     norm["id"] = eid.strip()
@@ -409,18 +411,18 @@ def add_entry(
     scope_l = scope.strip().lower()
     if scope_l not in SCOPES:
         raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(SCOPES)}")
-    if src_l == SYNTHETIC_SOURCE and scope_l == WORLD_SCOPE:
+    if src_l in _CAPPED_OBSERVED_SOURCES and scope_l == WORLD_SCOPE:
         raise ValueError(
-            f"source={SYNTHETIC_SOURCE!r} cannot write to scope={WORLD_SCOPE!r}; "
+            f"source={src_l!r} cannot write to scope={WORLD_SCOPE!r}; "
             "world grounding must come from oracle or human evidence."
         )
-    if src_l == SYNTHETIC_SOURCE and refuted:
+    if src_l in _CAPPED_OBSERVED_SOURCES and refuted:
         raise ValueError(
-            f"source={SYNTHETIC_SOURCE!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
+            f"source={src_l!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
         )
-    if src_l == SYNTHETIC_SOURCE and TIER_RANK[tier_u] > TIER_RANK["OBSERVED"]:
+    if src_l in _CAPPED_OBSERVED_SOURCES and TIER_RANK[tier_u] > TIER_RANK["OBSERVED"]:
         raise ValueError(
-            f"source={SYNTHETIC_SOURCE!r} is capped at OBSERVED tier (got {tier_u}); "
+            f"source={src_l!r} is capped at OBSERVED tier (got {tier_u}); "
             "verify with an oracle or human before promoting."
         )
     clean_ev = redact_text(evidence.strip())
@@ -491,16 +493,16 @@ def add_entry(
         status = "REFUTED" if refuted else "ACTIVE"
         if existing is not None:
             prev_src = str(existing.get("source") or "oracle")
-            if prev_src != SYNTHETIC_SOURCE and src_l == SYNTHETIC_SOURCE:
+            if prev_src not in _CAPPED_OBSERVED_SOURCES and src_l in _CAPPED_OBSERVED_SOURCES:
                 raise ValueError(
-                    f"Refusing to mutate {prev_src!r} ledger entry {existing['id']!r} from source={SYNTHETIC_SOURCE!r}."
+                    f"Refusing to mutate {prev_src!r} ledger entry {existing['id']!r} from source={src_l!r}."
                 )
-            if prev_src == SYNTHETIC_SOURCE and src_l != SYNTHETIC_SOURCE:
+            if prev_src in _CAPPED_OBSERVED_SOURCES and src_l not in _CAPPED_OBSERVED_SOURCES:
                 if not clean_ev and not refuted:
                     raise ValueError(
-                        f"Promoting {SYNTHETIC_SOURCE!r} entry {existing['id']!r} to {src_l!r} requires non-empty --evidence."
+                        f"Promoting {prev_src!r} entry {existing['id']!r} to {src_l!r} requires non-empty --evidence."
                     )
-                existing["promoted_from"] = SYNTHETIC_SOURCE
+                existing["promoted_from"] = prev_src
                 existing["source"] = src_l
             else:
                 existing["source"] = src_l
@@ -570,9 +572,9 @@ def refute_entry(
     src_l = source.strip().lower()
     if src_l not in SOURCES:
         raise ValueError(f"Invalid source {source!r}; expected one of {', '.join(SOURCES)}")
-    if src_l == SYNTHETIC_SOURCE:
+    if src_l in _CAPPED_OBSERVED_SOURCES:
         raise ValueError(
-            f"source={SYNTHETIC_SOURCE!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
+            f"source={src_l!r} cannot emit REFUTED verdicts; verify with an oracle or human first."
         )
     clean_reason = redact_text(reason.strip())
     clean_ev = redact_text(evidence.strip())
@@ -786,6 +788,7 @@ def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
         "verified": 0,
         "observed": 0,
         "synthetic": 0,
+        "stale_cache": 0,
         "refuted": 0,
         "invalidated": 0,
     }
@@ -806,6 +809,8 @@ def ledger_counts(data: dict[str, Any]) -> dict[str, int]:
                 counts[t] += 1
             if e.get("source") == SYNTHETIC_SOURCE:
                 counts["synthetic"] += 1
+            elif e.get("source") == STALE_CACHE_SOURCE:
+                counts["stale_cache"] += 1
     return counts
 
 
@@ -838,9 +843,10 @@ def format_rollover_index(
     name = str(data.get("name") or p.stem or "default")
     pin_part = f" pins={counts['pins']}" if counts["pins"] else ""
     syn_part = f" synthetic={counts['synthetic']}" if counts["synthetic"] else ""
+    sc_part = f" stale_cache={counts['stale_cache']}" if counts["stale_cache"] else ""
     hdr = (
         f"[ledger:{name}{scope_part}{pin_part} proven={counts['proven']} tested={counts['tested']} "
-        f"verified={counts['verified']} observed={counts['observed']}{syn_part} "
+        f"verified={counts['verified']} observed={counts['observed']}{syn_part}{sc_part} "
         f"refuted={counts['refuted']} invalidated={counts['invalidated']} file={p}]"
     )
     pinned_active = [
@@ -883,6 +889,11 @@ def format_rollover_index(
         lines.append("\n### Recent Verified / Observed")
         for e in recent_other:
             ev = f" — `{e['evidence']}`" if e.get("evidence") else ""
-            syn = " [SYNTHETIC · NOT EVIDENCE]" if e.get("source") == SYNTHETIC_SOURCE else ""
-            lines.append(f"- `{e['id']}` [{e['tier']}]{syn} {e['claim']}{ev}")
+            if e.get("source") == SYNTHETIC_SOURCE:
+                src_badge = " [SYNTHETIC · NOT EVIDENCE]"
+            elif e.get("source") == STALE_CACHE_SOURCE:
+                src_badge = " [STALE-CACHE]"
+            else:
+                src_badge = ""
+            lines.append(f"- `{e['id']}` [{e['tier']}]{src_badge} {e['claim']}{ev}")
     return "\n".join(lines).rstrip() + "\n"

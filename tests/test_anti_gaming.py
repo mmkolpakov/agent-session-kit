@@ -360,6 +360,221 @@ class TestAntiGamingAndAdversarialReplay(unittest.TestCase):
             self.assertEqual(len(rep["over_240k_subagents"]), 1)
             self.assertEqual(rep["over_240k_subagents"][0]["max_ctx"], 285000)
 
+    def test_read_path_legacy_and_tampered_receipts_fail_closed(self) -> None:
+        from agent_session_kit.audit import check_audits, format_audit_report, format_hook_audit_hint
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            h = hashlib.sha256(b"x = 1\n").hexdigest()
+            af = root / ".ai" / "audits.json"
+            af.parent.mkdir()
+
+            # 1) Legacy pre-v1.11 receipt with matching legacy receipt_id but executed=False & coverage=[]
+            from agent_session_kit.audit import _compute_receipt_id
+            legacy_rid = _compute_receipt_id(
+                name="old-night-audit",
+                tier=3,
+                verdict="PASS",
+                inputs=["app.py"],
+                excludes=[],
+                file_hashes={"app.py": h},
+                coverage=[],
+                oracle_digest="",
+                oracle_exit=0,
+                audit_class="code",
+            )
+            af.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "audits": {
+                        "old-night-audit": {
+                            "receipt_id": legacy_rid,
+                            "name": "old-night-audit",
+                            "tier": 3,
+                            "verdict": "PASS",
+                            "inputs": ["app.py"],
+                            "files": {"app.py": h},
+                            "recorded_utc": "2026-12-24T22:00:00Z",
+                            "oracle": {"cmd": "pytest", "exit_code": 0, "executed": False},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            res = check_audits(root=root, audits_path=af)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["status"], "LEGACY")
+            self.assertEqual(res[0]["verdict"], "UNVERIFIED")
+            self.assertFalse(res[0]["oracle_verified"])
+            self.assertIn("unexecuted_declared_oracle", res[0]["issues"])
+            self.assertIn("missing_tier3_coverage", res[0]["issues"])
+            self.assertIn("audit:LEGACY(old-night-audit)", format_hook_audit_hint(root, audits_path=af))
+            self.assertEqual(cli_main(["audit", "--root", str(root), "--file", str(af), "check", "--strict"]), 1)
+
+            # 2) Valid v1.12 receipt then manually flipped verdict/tampered JSON -> INVALID + UNVERIFIED
+            rec = record_audit(
+                "real-gate",
+                ["app.py"],
+                root=root,
+                audits_path=af,
+                tier=2,
+                verdict="FAIL",
+                oracle_cmd=f"{sys.executable} -c \"import sys; sys.exit(1)\"",
+                run_oracle=True,
+            )
+            self.assertEqual(rec["verdict"], "FAIL")
+            raw = json.loads(af.read_text(encoding="utf-8"))
+            raw["audits"]["real-gate"]["verdict"] = "PASS"
+            raw["audits"]["real-gate"]["oracle_verified"] = True
+            af.write_text(json.dumps(raw), encoding="utf-8")
+            res2 = check_audits(root=root, audits_path=af, name="real-gate")
+            self.assertEqual(res2[0]["status"], "INVALID")
+            self.assertEqual(res2[0]["verdict"], "UNVERIFIED")
+            self.assertIn("receipt_id_mismatch", res2[0]["issues"])
+            self.assertIn("audit:INVALID(real-gate)", format_hook_audit_hint(root, audits_path=af))
+            self.assertIn("INVALID", format_audit_report(res2))
+
+    def test_stale_cache_snapshot_age_and_ledger_source_cap(self) -> None:
+        from agent_session_kit.audit import check_audits, format_audit_report, format_hook_audit_hint
+        from agent_session_kit.ledger import add_entry, format_rollover_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mirror = root / "cnp_mirror.json"
+            mirror.write_text('{"pr": 42}\n', encoding="utf-8")
+            # Fresh file mtime (just written!), but explicit snapshot_ts is 13 days old -> must fail closed!
+            old_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=13)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec_old = record_audit(
+                "live-pr-check",
+                ["cnp_mirror.json"],
+                root=root,
+                audit_class="ops",
+                tier=2,
+                verdict="PASS",
+                oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                run_oracle=True,
+                snapshot_ts=old_ts,
+                max_input_age_hours=24,
+            )
+            self.assertEqual(rec_old["verdict"], "UNVERIFIED")
+            self.assertEqual(rec_old["unverified_reason"], "stale_cache_age_exceeded")
+            chk = check_audits(root=root, name="live-pr-check")
+            self.assertEqual(chk[0]["status"], "STALE-CACHE")
+            self.assertEqual(chk[0]["age_source"], "explicit")
+            self.assertIn("STALE-CACHE", format_audit_report(chk))
+            self.assertIn("audit:STALE-CACHE(live-pr-check)", format_hook_audit_hint(root))
+            self.assertEqual(cli_main(["audit", "--root", str(root), "check", "--name", "live-pr-check", "--strict"]), 1)
+
+            # Unknown snapshot_ts with max_input_age_hours also fails closed!
+            rec_unk = record_audit(
+                "unk-age",
+                ["cnp_mirror.json"],
+                root=root,
+                audit_class="ops",
+                tier=2,
+                verdict="PASS",
+                oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                run_oracle=True,
+                snapshot_ts="unknown",
+                max_input_age_hours=24,
+            )
+            self.assertEqual(rec_unk["verdict"], "UNVERIFIED")
+            self.assertEqual(rec_unk["unverified_reason"], "stale_cache_unknown_age")
+
+            # Future snapshot_ts (e.g. 2099) rejected on record AND fails closed to INVALID on read!
+            with self.assertRaises(ValueError):
+                record_audit(
+                    "future-snap",
+                    ["cnp_mirror.json"],
+                    root=root,
+                    audit_class="ops",
+                    tier=2,
+                    verdict="PASS",
+                    oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                    run_oracle=True,
+                    snapshot_ts="2099-01-01T00:00:00Z",
+                    max_input_age_hours=24,
+                )
+            # Hand-crafted receipt with future snapshot_ts -> INVALID + UNVERIFIED on read
+            import hashlib
+            from agent_session_kit.audit import _compute_receipt_id
+            mh = hashlib.sha256(mirror.read_bytes()).hexdigest()
+            fut_rid = _compute_receipt_id(
+                name="forged-future",
+                tier=2,
+                verdict="PASS",
+                inputs=["cnp_mirror.json"],
+                excludes=[],
+                file_hashes={"cnp_mirror.json": mh},
+                coverage=[],
+                oracle_digest="a" * 64,
+                oracle_exit=0,
+                audit_class="ops",
+                snapshot_ts="2099-01-01T00:00:00Z",
+            )
+            fut_af = root / ".ai" / "future_audits.json"
+            fut_af.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "audits": {
+                        "forged-future": {
+                            "receipt_id": fut_rid,
+                            "name": "forged-future",
+                            "tier": 2,
+                            "audit_class": "ops",
+                            "verdict": "PASS",
+                            "oracle_verified": True,
+                            "inputs": ["cnp_mirror.json"],
+                            "files": {"cnp_mirror.json": mh},
+                            "oracle": {"cmd": "pytest", "exit_code": 0, "digest": "a" * 64, "executed": True},
+                            "snapshot_ts": "2099-01-01T00:00:00Z",
+                            "max_input_age_hours": 24,
+                            "recorded_utc": "2026-12-25T08:00:00Z",
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            fut_res = check_audits(root=root, audits_path=fut_af, name="forged-future")
+            self.assertEqual(fut_res[0]["status"], "INVALID")
+            self.assertEqual(fut_res[0]["verdict"], "UNVERIFIED")
+            self.assertIn("future_snapshot_ts", fut_res[0]["issues"])
+
+            # Fresh snapshot_ts passes initially, then fails check --max-input-age-hours when stricter threshold passed
+            fresh_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec_ok = record_audit(
+                "fresh-snap",
+                ["cnp_mirror.json"],
+                root=root,
+                audit_class="ops",
+                tier=2,
+                verdict="PASS",
+                oracle_cmd=f"{sys.executable} -c \"print('ok')\"",
+                run_oracle=True,
+                snapshot_ts=fresh_ts,
+                max_input_age_hours=24,
+            )
+            self.assertEqual(rec_ok["verdict"], "PASS")
+            self.assertEqual(check_audits(root=root, name="fresh-snap")[0]["status"], "FRESH")
+            self.assertEqual(check_audits(root=root, name="fresh-snap", max_input_age_hours=1.0)[0]["status"], "STALE-CACHE")
+
+            # Ledger source='stale_cache': capped at OBSERVED, banned from world_grounding & REFUTED, tagged [STALE-CACHE]
+            lp = root / ".ai" / "ledger.json"
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Mirror shows PR 42 merged", tier="VERIFIED", source="stale_cache", evidence="mirror")
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Mirror shows PR 42 merged", tier="OBSERVED", source="stale_cache", scope="world_grounding")
+            with self.assertRaises(ValueError):
+                add_entry(lp, claim="Mirror shows PR 42 closed", tier="OBSERVED", source="stale_cache", refuted=True, reason="old")
+            entry, _ = add_entry(lp, claim="Mirror snapshot from Dec 12 shows PR 42 open", tier="OBSERVED", source="stale_cache", evidence="cnp-mirror")
+            self.assertEqual(entry["source"], "stale_cache")
+            self.assertEqual(entry["tier"], "OBSERVED")
+            idx = format_rollover_index(lp)
+            self.assertIn("stale_cache=1", idx)
+            self.assertIn("[STALE-CACHE]", idx)
+
 
 if __name__ == "__main__":
     unittest.main()

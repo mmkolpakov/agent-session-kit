@@ -59,6 +59,7 @@ from .ledger import (
     INVARIANT_KINDS,
     SCOPES,
     SOURCES,
+    STALE_CACHE_SOURCE,
     SYNTHETIC_SOURCE,
     TIERS,
     WORLD_SCOPE,
@@ -199,6 +200,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             coverage=args.coverage,
             council_receipt=args.council_receipt or "",
             skip_ledger=args.skip_ledger,
+            snapshot_ts=args.snapshot_ts or "",
+            max_input_age_hours=args.max_input_age_hours,
             require_oracle=not args.allow_unverified,
         )
         if args.json:
@@ -217,13 +220,17 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             audits_path=args.file,
             name=getattr(args, "name", None),
             fast_hook=False,
+            max_input_age_hours=getattr(args, "max_input_age_hours", None),
         )
         if args.json:
             print(json.dumps(results, indent=2, ensure_ascii=False))
         else:
             print(format_audit_report(results))
         if cmd == "check" and args.strict:
-            if not results or any(r["status"] != "FRESH" or r["verdict"] != "PASS" for r in results):
+            if not results or any(
+                r["status"] != "FRESH" or r["verdict"] != "PASS" or not r.get("oracle_verified") or r.get("issues")
+                for r in results
+            ):
                 return 1
         return 0
 
@@ -457,8 +464,13 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
             print(json.dumps({"entry": entry, "invalidated": invalidated}, indent=2, ensure_ascii=False))
         else:
             tag = "REFUTED" if entry["status"] == "REFUTED" else entry["tier"]
-            syn = " [SYNTHETIC · NOT EVIDENCE]" if entry.get("source") == SYNTHETIC_SOURCE else ""
-            print(f"[{tag}]{syn} {entry['id']}: {entry['claim']}")
+            if entry.get("source") == SYNTHETIC_SOURCE:
+                src_badge = " [SYNTHETIC · NOT EVIDENCE]"
+            elif entry.get("source") == STALE_CACHE_SOURCE:
+                src_badge = " [STALE-CACHE]"
+            else:
+                src_badge = ""
+            print(f"[{tag}]{src_badge} {entry['id']}: {entry['claim']}")
             if invalidated:
                 print(f"  Cascade-invalidated dependents: {', '.join(invalidated)}")
         return 0
@@ -998,13 +1010,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--coverage", action="append", default=[], help="Verified coverage axes (comma-separated or repeatable; required for Tier 3 PASS).")
     p_ar.add_argument("--council-receipt", default="", help="Optional Bifrost compare_models server receipt_id (q_...) to verify quorum & mcp-stdio transport.")
     p_ar.add_argument("--skip-ledger", default=None, help="Optional skip-ledger.json path; expired or unowned skips force FAIL.")
+    p_ar.add_argument("--snapshot-ts", default="", help="Optional explicit ISO-8601 UTC timestamp of external snapshot/mirror (or 'unknown'; takes priority over file mtime).")
+    p_ar.add_argument("--max-input-age-hours", type=float, default=None, help="Optional max snapshot/input age in hours; exceeded or unknown age fails closed to STALE-CACHE / UNVERIFIED.")
     p_ar.add_argument("--allow-unverified", action="store_true", help="Allow PASS without oracle proof (records oracle_verified=false; otherwise downgraded to UNVERIFIED).")
     p_ar.add_argument("--json", action="store_true")
     p_ar.set_defaults(func=_cmd_audit)
 
-    p_ac = au_sub.add_parser("check", help="Re-hash tracked inputs and report FRESH or STALE.")
+    p_ac = au_sub.add_parser("check", help="Re-hash tracked inputs and report FRESH, STALE, STALE-CACHE, LEGACY, or INVALID.")
     p_ac.add_argument("--name", default=None, help="Check a single named audit receipt.")
-    p_ac.add_argument("--strict", action="store_true", help="Exit 1 if any receipt is STALE or verdict != PASS.")
+    p_ac.add_argument("--max-input-age-hours", type=float, default=None, help="Optional max snapshot/input age in hours to enforce at check time.")
+    p_ac.add_argument("--strict", action="store_true", help="Exit 1 if any receipt is not verified FRESH+PASS.")
     p_ac.add_argument("--json", action="store_true")
     p_ac.set_defaults(func=_cmd_audit)
 

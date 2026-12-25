@@ -2,6 +2,16 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [1.12.0] - 2026-12-25
+
+- **Fail-closed read-path receipt validation & hook gate (`askit audit check`, `askit prompt-hook`):**
+  - `_check_single_receipt` now recomputes `receipt_id` over canonical fields on read (detecting manual verdict flips or corrupted JSON as `INVALID` / `UNVERIFIED`) and enforces v1.11+ invariants on `PASS` receipts (`oracle.executed == True` with non-empty digest, non-empty Tier-3 `coverage`, valid `audit_class`, no `executed=False` + `exit_code=0`).
+  - Pre-v1.11 receipts remain preserved on disk for history, but resolve to `LEGACY` (`verdict=UNVERIFIED`) rather than silently passing as `FRESH PASS`.
+  - Replaced the `FRESH + PASS` skip in `format_hook_audit_hint` with a strict allowlist requiring `oracle_verified=True` and zero invariant/integrity issues; `audit check --strict` enforces the same invariant.
+- **Explicit `STALE-CACHE` snapshot freshness gating (`audit.py` + `ledger.py`):**
+  - Added `--snapshot-ts <ISO-8601-UTC|unknown>` (strict priority over filesystem `mtime`, which `cp`/`git checkout`/`rsync` can reset) and `--max-input-age-hours <H>` to `askit audit record` and `askit audit check`; exceeded or unknown snapshot age fails closed to `STALE-CACHE` (`verdict=UNVERIFIED`) and surfaces in `format_audit_report` / `prompt-hook`.
+  - Added `--source stale_cache` to `askit ledger add`, capping entries strictly at `OBSERVED` (cannot populate `world_grounding`, cannot emit `REFUTED`, cannot mutate `oracle`/`human` entries) and rendering explicit `[STALE-CACHE]` badges in CLI output and rollover indices.
+
 ## [1.11.0] - 2026-12-25
 
 - **Fail-closed anti-gaming receipts (`askit audit record|remove`):**

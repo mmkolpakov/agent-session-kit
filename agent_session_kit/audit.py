@@ -19,6 +19,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -533,6 +534,37 @@ def _expand_inputs(
     return sorted(matched), empty_inputs, glob_matched, literals
 
 
+_MAX_FUTURE_SKEW_S = 300  # Allow up to 5 min NTP clock skew; reject further-future snapshot timestamps.
+
+
+def _parse_snapshot_ts(raw: str) -> tuple[str, dt.datetime | None]:
+    """Validate optional snapshot timestamp: '' -> ('', None), 'unknown' -> ('unknown', None), else ISO-8601 UTC."""
+    s = str(raw or "").strip()
+    if not s:
+        return "", None
+    if s.lower() == "unknown":
+        return "unknown", None
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"Invalid --snapshot-ts {raw!r}: expected ISO-8601 UTC timestamp (e.g. 2026-12-25T10:00:00Z) or 'unknown'.") from None
+    if parsed.tzinfo is None:
+        raise ValueError(f"Invalid --snapshot-ts {raw!r}: timezone offset or 'Z' suffix is required.")
+    utc_dt = parsed.astimezone(dt.timezone.utc)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), utc_dt
+
+
+def _validate_max_age_hours(raw: float | int | None) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Invalid max_input_age_hours {raw!r}: expected positive number.")
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"Invalid max_input_age_hours {raw!r}: expected finite number > 0.")
+    return val
+
+
 def _compute_receipt_id(
     *,
     name: str,
@@ -545,6 +577,7 @@ def _compute_receipt_id(
     oracle_digest: str = "",
     oracle_exit: int | None = None,
     audit_class: str = "code",
+    snapshot_ts: str = "",
 ) -> str:
     canonical: dict[str, Any] = {
         "name": name,
@@ -560,6 +593,8 @@ def _compute_receipt_id(
         canonical["coverage"] = sorted(coverage)
     if oracle_digest or oracle_exit is not None:
         canonical["oracle"] = {"exit_code": oracle_exit, "digest": oracle_digest}
+    if snapshot_ts:
+        canonical["snapshot_ts"] = snapshot_ts
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return "a_" + hashlib.sha256(raw).hexdigest()[:16]
 
@@ -733,6 +768,8 @@ def record_audit(
     council_receipt: str = "",
     quorum_receipts_path: str | Path | None = None,
     skip_ledger: str | Path | None = None,
+    snapshot_ts: str = "",
+    max_input_age_hours: float | None = None,
     require_oracle: bool = True,
 ) -> dict[str, Any]:
     """Record a content-addressed, oracle-bound audit receipt over explicit files and/or relative globs.
@@ -751,6 +788,8 @@ def record_audit(
     clean_tier = _validate_tier(tier)
     clean_class = _validate_audit_class(audit_class)
     clean_verdict = _validate_verdict(verdict)
+    norm_snapshot_ts, parsed_snapshot_dt = _parse_snapshot_ts(snapshot_ts)
+    norm_max_age_h = _validate_max_age_hours(max_input_age_hours)
     if not inputs:
         raise ValueError("At least one input file or glob pattern is required.")
     norm_inputs = sorted(dict.fromkeys(_normalize_pattern(x) for x in inputs))
@@ -775,6 +814,24 @@ def record_audit(
             raise ValueError(f"Input file vanished or became invalid during record: {rel}") from None
         file_hashes[rel] = digest
         stat_cache[rel] = {"size": size, "mtime_ns": mtime_ns}
+
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    oldest_mtime_ns = min(v["mtime_ns"] for v in stat_cache.values())
+    oldest_mtime_dt = dt.datetime.fromtimestamp(oldest_mtime_ns / 1e9, tz=dt.timezone.utc)
+    oldest_mtime_utc = oldest_mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if norm_snapshot_ts == "unknown":
+        age_source = "unknown"
+        age_hours: float | None = None
+    elif parsed_snapshot_dt is not None:
+        if (parsed_snapshot_dt - now_dt).total_seconds() > _MAX_FUTURE_SKEW_S:
+            raise ValueError(
+                f"Future --snapshot-ts is not allowed (>{_MAX_FUTURE_SKEW_S}s ahead of UTC now): {snapshot_ts!r}"
+            )
+        age_source = "explicit"
+        age_hours = max(0.0, (now_dt - parsed_snapshot_dt).total_seconds() / 3600.0)
+    else:
+        age_source = "mtime"
+        age_hours = max(0.0, (now_dt - oldest_mtime_dt).total_seconds() / 3600.0)
 
     oracle_info: dict[str, Any] | None = None
     if run_oracle:
@@ -857,6 +914,10 @@ def record_audit(
             clean_verdict = "UNVERIFIED"
             unverified_reason = f"council_receipt_{council_info['detail']}"
 
+    if clean_verdict == "PASS" and norm_max_age_h is not None and (age_hours is None or age_hours > norm_max_age_h):
+        clean_verdict = "UNVERIFIED"
+        unverified_reason = "stale_cache_unknown_age" if age_hours is None else "stale_cache_age_exceeded"
+
     receipt_id = _compute_receipt_id(
         name=clean_name,
         tier=clean_tier,
@@ -868,6 +929,7 @@ def record_audit(
         oracle_digest=str((oracle_info or {}).get("digest") or ""),
         oracle_exit=(oracle_info or {}).get("exit_code"),
         audit_class=clean_class,
+        snapshot_ts=norm_snapshot_ts,
     )
     receipt: dict[str, Any] = {
         "receipt_id": receipt_id,
@@ -881,10 +943,18 @@ def record_audit(
         "excludes": norm_excludes,
         "files": file_hashes,
         "stat_cache": stat_cache,
+        "oldest_input_mtime_utc": oldest_mtime_utc,
         "note": redact_text(" ".join(str(note or "").split())),
         "anchor": " ".join(str(anchor or "").split())[:80],
         "recorded_utc": _now_utc(),
     }
+    if norm_snapshot_ts:
+        receipt["snapshot_ts"] = norm_snapshot_ts
+    if norm_max_age_h is not None:
+        receipt["max_input_age_hours"] = norm_max_age_h
+    if norm_snapshot_ts or norm_max_age_h is not None:
+        receipt["age_source"] = age_source
+        receipt["recorded_age_hours"] = round(age_hours, 2) if age_hours is not None else None
     if oracle_info is not None:
         receipt["oracle"] = oracle_info
     if norm_coverage:
@@ -946,16 +1016,36 @@ def _check_single_receipt(
     max_files: int | None,
     max_bytes: int | None,
     deadline: float | None,
+    max_input_age_hours: float | None = None,
 ) -> dict[str, Any]:
     name = str(receipt.get("name") or "")
-    tier = int(receipt.get("tier") or 3)
-    verdict = str(receipt.get("verdict") or "PASS").upper()
+    raw_tier = receipt.get("tier")
+    tier = raw_tier if (isinstance(raw_tier, int) and not isinstance(raw_tier, bool)) else -1
+    verdict = str(receipt.get("verdict") or "").strip().upper()
     receipt_id = str(receipt.get("receipt_id") or "")
     recorded_utc = str(receipt.get("recorded_utc") or "")
     raw_inputs = receipt.get("inputs")
     raw_excludes = receipt.get("excludes") or []
     recorded_files = receipt.get("files")
     stat_cache = receipt.get("stat_cache") if isinstance(receipt.get("stat_cache"), dict) else {}
+
+    integrity_issues: list[str] = []
+    legacy_issues: list[str] = []
+    if tier not in AUDIT_TIERS:
+        integrity_issues.append(f"invalid_tier:{raw_tier!r}")
+        tier = 3
+    if verdict not in AUDIT_VERDICTS:
+        integrity_issues.append(f"invalid_verdict:{receipt.get('verdict')!r}")
+        verdict = "UNVERIFIED"
+    raw_class = receipt.get("audit_class")
+    if raw_class is None:
+        legacy_issues.append("missing_audit_class")
+        eff_class = "code"
+    else:
+        eff_class = str(raw_class).strip().lower()
+        if eff_class not in AUDIT_CLASSES:
+            integrity_issues.append(f"invalid_audit_class:{raw_class!r}")
+            eff_class = "code"
 
     if not isinstance(raw_inputs, list) or not raw_inputs or not isinstance(recorded_files, dict) or not recorded_files:
         return {
@@ -1111,13 +1201,131 @@ def _check_single_receipt(
     missing.sort()
     changed.sort()
     is_stale = bool(changed or missing or added or empty_inputs)
+
+    # Read-path receipt_id recomputation (catches accidental edits, corruption, and manual verdict flips)
+    oracle = receipt.get("oracle")
+    oracle_digest = str(oracle.get("digest") or "") if isinstance(oracle, dict) else ""
+    oracle_exit = oracle.get("exit_code") if isinstance(oracle, dict) else None
+    cov_list = [str(c) for c in (receipt.get("coverage") or [])] if isinstance(receipt.get("coverage"), list) else []
+    raw_snap_ts = str(receipt.get("snapshot_ts") or "").strip()
+    expected_rid = _compute_receipt_id(
+        name=name,
+        tier=tier,
+        verdict=verdict,
+        inputs=norm_inputs,
+        excludes=norm_excludes,
+        file_hashes={str(k): str(v) for k, v in recorded_files.items()},
+        coverage=cov_list,
+        oracle_digest=oracle_digest,
+        oracle_exit=oracle_exit,
+        audit_class=eff_class,
+        snapshot_ts=raw_snap_ts,
+    )
+    if not receipt_id or receipt_id != expected_rid:
+        integrity_issues.append("receipt_id_mismatch")
+
+    # Fail-closed v1.11+ invariants on PASS receipts (prevents legacy/unexecuted PASS from reading FRESH+PASS)
+    has_exec_oracle = bool(
+        isinstance(oracle, dict)
+        and oracle.get("executed") is True
+        and oracle.get("exit_code") == 0
+        and oracle_digest.strip()
+    )
+    if verdict == "PASS":
+        if isinstance(oracle, dict) and oracle.get("executed") is False and oracle.get("exit_code") == 0:
+            legacy_issues.append("unexecuted_declared_oracle")
+        if not bool(receipt.get("oracle_verified", False)) or not has_exec_oracle:
+            legacy_issues.append("unverified_oracle")
+        if tier == 3 and not cov_list:
+            legacy_issues.append("missing_tier3_coverage")
+        if eff_class == "code" and _all_doc_files(list(recorded_files.keys())):
+            legacy_issues.append("md_only_code_inputs")
+
+    # Snapshot age evaluation (explicit snapshot_ts takes priority over filesystem mtime)
+    eff_max_age_h = max_input_age_hours
+    if eff_max_age_h is None and receipt.get("max_input_age_hours") is not None:
+        try:
+            eff_max_age_h = _validate_max_age_hours(receipt.get("max_input_age_hours"))
+        except ValueError:
+            integrity_issues.append("invalid_max_input_age_hours")
+            eff_max_age_h = None
+
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    age_hours: float | None = None
+    age_source = "unknown"
+    if raw_snap_ts:
+        if raw_snap_ts.lower() == "unknown":
+            age_source = "unknown"
+            age_hours = None
+        else:
+            try:
+                _norm_s, snap_dt = _parse_snapshot_ts(raw_snap_ts)
+                if snap_dt is not None:
+                    if (snap_dt - now_dt).total_seconds() > _MAX_FUTURE_SKEW_S:
+                        integrity_issues.append("future_snapshot_ts")
+                    else:
+                        age_source = "explicit"
+                        age_hours = max(0.0, (now_dt - snap_dt).total_seconds() / 3600.0)
+            except ValueError:
+                integrity_issues.append("invalid_snapshot_ts")
+    else:
+        mtime_ns_vals: list[int] = []
+        for rel in common:
+            cached = stat_cache.get(rel) if isinstance(stat_cache.get(rel), dict) else None
+            if cached and isinstance(cached.get("mtime_ns"), int):
+                mtime_ns_vals.append(int(cached["mtime_ns"]))
+        if not mtime_ns_vals and receipt.get("oldest_input_mtime_utc"):
+            try:
+                _, mdt = _parse_snapshot_ts(str(receipt["oldest_input_mtime_utc"]))
+                if mdt is not None:
+                    age_source = "mtime"
+                    age_hours = max(0.0, (now_dt - mdt).total_seconds() / 3600.0)
+            except ValueError:
+                pass
+        elif mtime_ns_vals:
+            oldest_dt = dt.datetime.fromtimestamp(min(mtime_ns_vals) / 1e9, tz=dt.timezone.utc)
+            age_source = "mtime"
+            age_hours = max(0.0, (now_dt - oldest_dt).total_seconds() / 3600.0)
+
+    stale_cache_exceeded = bool(
+        eff_max_age_h is not None and (age_hours is None or age_hours > eff_max_age_h)
+    )
+
+    all_issues = list(integrity_issues) + list(legacy_issues)
+    if stale_cache_exceeded:
+        all_issues.append("stale_cache_unknown_age" if age_hours is None else "stale_cache_age_exceeded")
+
+    effective_verdict = verdict
+    effective_oracle_verified = bool(receipt.get("oracle_verified", False)) and (has_exec_oracle if verdict == "PASS" else True)
+    if integrity_issues:
+        status = "INVALID"
+        effective_verdict = "UNVERIFIED"
+        effective_oracle_verified = False
+    elif is_stale:
+        status = "STALE"
+        if verdict == "PASS" and (legacy_issues or stale_cache_exceeded):
+            effective_verdict = "UNVERIFIED"
+            effective_oracle_verified = False
+    elif stale_cache_exceeded:
+        status = "STALE-CACHE"
+        if effective_verdict == "PASS":
+            effective_verdict = "UNVERIFIED"
+    elif verdict == "PASS" and legacy_issues:
+        status = "LEGACY"
+        effective_verdict = "UNVERIFIED"
+        effective_oracle_verified = False
+    else:
+        status = "FRESH"
+
     return {
         "name": name,
         "tier": tier,
-        "verdict": verdict,
+        "audit_class": eff_class,
+        "verdict": effective_verdict,
+        "recorded_verdict": verdict,
         "receipt_id": receipt_id,
         "recorded_utc": recorded_utc,
-        "status": "STALE" if is_stale else "FRESH",
+        "status": status,
         "changed": changed,
         "missing": missing,
         "added": added,
@@ -1125,9 +1333,14 @@ def _check_single_receipt(
         "file_count": len(recorded_files),
         "note": str(receipt.get("note") or ""),
         "anchor": str(receipt.get("anchor") or ""),
-        "oracle_verified": bool(receipt.get("oracle_verified", False)),
-        "oracle": receipt.get("oracle"),
-        "coverage": list(receipt.get("coverage") or []),
+        "oracle_verified": effective_oracle_verified,
+        "oracle": oracle,
+        "coverage": cov_list,
+        "issues": all_issues,
+        "age_source": age_source,
+        "age_hours": round(age_hours, 2) if age_hours is not None else None,
+        "snapshot_ts": raw_snap_ts,
+        "max_input_age_hours": eff_max_age_h,
     }
 
 
@@ -1140,8 +1353,10 @@ def check_audits(
     max_files: int = HOOK_DEFAULT_MAX_FILES,
     max_bytes: int = HOOK_DEFAULT_MAX_BYTES,
     deadline_s: float = HOOK_DEFAULT_DEADLINE_S,
+    max_input_age_hours: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Verify freshness of recorded audit receipts under `root`."""
+    """Verify freshness, integrity, snapshot age, and v1.11+ invariants of recorded audit receipts under `root`."""
+    norm_max_age_h = _validate_max_age_hours(max_input_age_hours)
     root_p, store_p = resolve_audits_path(root, audits_path)
     if not store_p.is_file():
         return []
@@ -1168,6 +1383,7 @@ def check_audits(
                 max_files=max_files,
                 max_bytes=max_bytes,
                 deadline=deadline,
+                max_input_age_hours=norm_max_age_h,
             )
         )
     return results
@@ -1182,13 +1398,19 @@ def format_audit_report(results: list[dict[str, Any]]) -> str:
         verdict = r["verdict"]
         tier = r["tier"]
         rid = r.get("receipt_id", "")
-        header = f"[{status:9s}] T{tier} {r['name']} ({verdict}, {r['file_count']} files, id={rid})"
+        header = f"[{status:11s}] T{tier} {r['name']} ({verdict}, {r['file_count']} files, id={rid})"
         details: list[str] = []
         if r.get("coverage"):
             details.append("cov=" + ",".join(r["coverage"][:6]))
         oracle = r.get("oracle")
         if isinstance(oracle, dict) and oracle.get("exit_code") is not None:
             details.append(f"oracle=exit:{oracle['exit_code']}")
+        if r.get("max_input_age_hours") is not None or r.get("snapshot_ts"):
+            age_s = "UNKNOWN" if r.get("age_hours") is None else f"{r['age_hours']:.1f}h"
+            lim_s = f"/max={r['max_input_age_hours']:.1f}h" if r.get("max_input_age_hours") is not None else ""
+            details.append(f"age={age_s}{lim_s}({r.get('age_source', 'unknown')})")
+        if r.get("issues"):
+            details.append("issues=" + ",".join(r["issues"][:4]))
         if r.get("changed"):
             details.append("changed=" + ",".join(r["changed"][:4]) + (f"+{len(r['changed'])-4}" if len(r["changed"]) > 4 else ""))
         if r.get("missing"):
@@ -1209,7 +1431,7 @@ def format_hook_audit_hint(
     audits_path: str | Path | None = None,
     max_chars: int = 130,
 ) -> str:
-    """Compact, timestamp-free prompt-hook indicator. Silent when all receipts are FRESH+PASS."""
+    """Compact, timestamp-free prompt-hook indicator. Silent ONLY when all receipts are verified FRESH+PASS."""
     if not cwd and not audits_path:
         return ""
     try:
@@ -1220,19 +1442,19 @@ def format_hook_audit_hint(
     except Exception:
         return ""
 
-    # Surface STALE, non-PASS verdicts (FAIL/DEFER), and UNCHECKED; silent on FRESH+PASS.
+    # Fail-closed allowlist: silence ONLY on verified FRESH+PASS with zero invariant/integrity issues.
     flagged: list[tuple[int, int, dict[str, Any]]] = []
     for r in results:
         st = r["status"]
         vd = r["verdict"]
         tier = int(r.get("tier") or 3)
-        if st == "FRESH" and vd == "PASS":
+        if st == "FRESH" and vd == "PASS" and r.get("oracle_verified") and not r.get("issues"):
             continue
-        if st == "STALE":
+        if st in ("STALE", "INVALID"):
             sev = 0
-        elif vd == "FAIL":
+        elif st == "STALE-CACHE" or vd == "FAIL":
             sev = 1
-        elif vd == "UNVERIFIED":
+        elif st == "LEGACY" or vd == "UNVERIFIED":
             sev = 2
         elif vd == "DEFER":
             sev = 3
@@ -1256,8 +1478,8 @@ def format_hook_audit_hint(
             shown = ",".join(delta[:2])
             extra = f"+{len(delta) - 2}" if len(delta) > 2 else ""
             tok = f"audit:STALE({nm}: {shown}{extra})" if shown else f"audit:STALE({nm})"
-        elif st == "UNCHECKED":
-            tok = f"audit:UNCHECKED({nm})"
+        elif st in ("INVALID", "LEGACY", "STALE-CACHE", "UNCHECKED"):
+            tok = f"audit:{st}({nm})"
         else:
             tok = f"audit:{vd}({nm})"
         candidate = "; ".join(tokens + [tok])
