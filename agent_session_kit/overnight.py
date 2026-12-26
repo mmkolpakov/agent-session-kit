@@ -22,8 +22,10 @@ import fcntl
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -35,6 +37,62 @@ VALID_TASK_STATUSES = ("pending", "in_progress", "done", "blocked", "skipped")
 DEFAULT_TASKS_FILE = ".ai/tasks.json"
 DEFAULT_INBOX_FILE = ".ai/inbox.jsonl"
 DEFAULT_DIGEST_FILE = ".ai/digest.md"
+DEFAULT_HEARTBEAT_FILE = ".ai/heartbeat.json"
+
+_PERMANENT_ERROR_RE = re.compile(
+    r"(syntaxerror|certificate[_\s]+verify[_\s]+failed|self[_\s-]+signed\s+certificate|"
+    r"unexpected\s+eof\s+while\s+parsing|sslv3_alert_bad_certificate)",
+    re.IGNORECASE,
+)
+
+_TRANSIENT_ERROR_RE = re.compile(
+    r"(connection\s+(?:reset|refused|aborted|closed)|remote\s+end\s+closed\s+connection|"
+    r"(?:read|connect|connection|socket|request|upstream|gateway|worker)\s+timed?\s*out|"
+    r"network\s+is\s+unreachable|temporary\s+failure\s+in\s+name\s+resolution|"
+    r"name\s+or\s+service\s+not\s+known|broken\s+pipe|"
+    r"\b(?:econnreset|etimedout|econnrefused|ehostunreach|enetunreach)\b|"
+    r"ssl[^\n]{0,40}(?:eof|timed?\s*out|handshake\s+failed|reset)|"
+    r"\bhttp(?:/[\d.]+)?\s*(?:429|500|502|503|504|520|522|524|525)\b|"
+    r"\bstatus[_\s=:]+(?:429|500|502|503|504|520|522|524|525)\b|"
+    r"\b(?:429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|"
+    r"502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b|"
+    r"unexpected\s+eof\s+(?:from|while\s+reading|on\s+socket|in\s+stream))",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_worker_error(err: str) -> bool:
+    if not err or _PERMANENT_ERROR_RE.search(err):
+        return False
+    return bool(_TRANSIENT_ERROR_RE.search(err))
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _sleep_interruptible(seconds: float, stop_file: Path) -> bool:
+    """Sleep up to `seconds`, waking early (returning True) if `stop_file` appears."""
+    rem = float(seconds)
+    if not math.isfinite(rem) or rem <= 0.0:
+        return stop_file.exists()
+    while rem > 0.0:
+        if stop_file.exists():
+            return True
+        step = min(0.5, rem)
+        time.sleep(step)
+        rem -= step
+    return stop_file.exists()
 
 
 def _utc_now() -> str:
@@ -579,11 +637,124 @@ def _read_wave_spend(spend_file: Path) -> float:
         return 0.0
 
 
+def build_live_status(
+    tasks_path: str | Path = DEFAULT_TASKS_FILE,
+    inbox_path: str | Path = DEFAULT_INBOX_FILE,
+    heartbeat_path: str | Path = DEFAULT_HEARTBEAT_FILE,
+) -> tuple[str, dict[str, Any]]:
+    """Build a 1-screen live status & velocity snapshot (zero LLM calls, disk-only)."""
+    tp = Path(tasks_path)
+    ip = Path(inbox_path)
+    hp = Path(heartbeat_path)
+
+    if tp.is_file():
+        data = load_tasks(tp)
+        tasks = list(data.get("tasks", []))
+        budget = float(data.get("budget_usd") or 0.0)
+        spent = float(data.get("spent_usd") or 0.0)
+        ready = get_ready_tasks(data)
+    else:
+        tasks = []
+        budget = 0.0
+        spent = 0.0
+        ready = []
+
+    done = [t for t in tasks if t.get("status") == "done"]
+    in_prog = [t for t in tasks if t.get("status") == "in_progress"]
+    blocked = [t for t in tasks if t.get("status") == "blocked"]
+    skipped = [t for t in tasks if t.get("status") == "skipped"]
+    open_tickets = [tk for tk in load_inbox(ip) if tk.get("status") == "open"]
+
+    hb: dict[str, Any] = {}
+    if hp.is_file():
+        try:
+            raw_hb = json.loads(hp.read_text(encoding="utf-8"))
+            if isinstance(raw_hb, dict):
+                hb = raw_hb
+        except (OSError, json.JSONDecodeError):
+            hb = {}
+
+    hb_pid = hb.get("pid")
+    hb_state = str(hb.get("status") or "")
+    pid_alive = _is_pid_alive(hb_pid)
+    if hb_state == "running":
+        runner_state = "RUNNING" if pid_alive else "STALE_CRASHED"
+    elif hb_state:
+        runner_state = hb_state.upper()
+    else:
+        runner_state = "NOT_STARTED"
+
+    durs = [float(x) for x in (hb.get("wave_durations_s") or []) if isinstance(x, (int, float)) and x > 0]
+    raw_avg = (sum(durs) / len(durs)) if durs else 0.0
+    avg_wave_s = round(raw_avg, 2) if raw_avg > 0 else 0.0
+    waves_per_hr = round(3600.0 / raw_avg, 1) if raw_avg > 0 else 0.0
+    active_task = hb.get("active_task_id") or (in_prog[0]["id"] if in_prog else None)
+    transient_retries = int(hb.get("transient_retries") or 0)
+    last_event = str(hb.get("last_event") or "-")
+    stop_reason = hb.get("stop_reason")
+    updated_at = str(hb.get("updated_at") or "-")
+
+    summary = {
+        "checked_at": _utc_now(),
+        "runner_state": runner_state,
+        "pid": hb_pid,
+        "pid_alive": pid_alive,
+        "active_task_id": active_task,
+        "total": len(tasks),
+        "done": len(done),
+        "in_progress": len(in_prog),
+        "ready": len(ready),
+        "blocked": len(blocked),
+        "skipped": len(skipped),
+        "open_tickets": len(open_tickets),
+        "budget_usd": budget,
+        "spent_usd": spent,
+        "waves_run": int(hb.get("waves_run") or 0),
+        "avg_wave_s": avg_wave_s,
+        "waves_per_hour": waves_per_hr,
+        "transient_retries": transient_retries,
+        "stop_reason": stop_reason,
+        "last_event": last_event,
+        "heartbeat_updated_at": updated_at,
+    }
+
+    pid_str = f" (pid={hb_pid}, alive={'yes' if pid_alive else 'no'})" if hb_pid else ""
+    vel_str = f"{waves_per_hr:.1f} waves/hr (avg {avg_wave_s:.1f}s)" if avg_wave_s > 0 else "n/a"
+    lines = [
+        f"# Live Runner Status ({summary['checked_at']})",
+        f"- **Runner:** {runner_state}{pid_str} · updated={updated_at}",
+        f"- **Active task:** `{active_task}`" if active_task else "- **Active task:** *(idle)*",
+        f"- **Queue:** {len(done)}/{len(tasks)} done · {len(ready)} ready · {len(in_prog)} in_progress · {len(blocked)} blocked · {len(skipped)} skipped",
+        f"- **Velocity:** {vel_str} · waves={summary['waves_run']} · transient_retries={transient_retries}",
+        f"- **Budget:** ${spent:.4f} / ${budget:.2f} · open_decisions={len(open_tickets)}",
+        f"- **Last event:** {last_event}",
+    ]
+    if stop_reason:
+        lines.append(f"- **Stop reason:** `{stop_reason}`")
+    return "\n".join(lines) + "\n", summary
+
+
+def _requeue_transient_task(tasks_path: Path, task_id: str, reason: str, spent_usd: float = 0.0) -> None:
+    """Return task to pending after a transient network glitch without burning attempts."""
+    with _file_lock(tasks_path):
+        data = load_tasks(tasks_path)
+        t = _find_task(data, task_id)
+        t["status"] = "pending"
+        t["last_error"] = redact_text(f"transient (auto-retrying): {reason.strip()}")[:400]
+        if spent_usd > 0:
+            t["spent_usd"] = round(float(t.get("spent_usd") or 0.0) + float(spent_usd), 6)
+            data["spent_usd"] = round(float(data.get("spent_usd") or 0.0) + float(spent_usd), 6)
+        t["updated_at"] = _utc_now()
+        data["updated_at"] = _utc_now()
+        _atomic_write_json(tasks_path, data)
+
+
 def run_sleep_loop(
     *,
     tasks_path: str | Path = DEFAULT_TASKS_FILE,
     inbox_path: str | Path = DEFAULT_INBOX_FILE,
     digest_path: str | Path = DEFAULT_DIGEST_FILE,
+    heartbeat_path: str | Path = DEFAULT_HEARTBEAT_FILE,
     worker_cmd: str,
     cwd: str | Path = ".",
     max_waves: int = 10,
@@ -591,19 +762,59 @@ def run_sleep_loop(
     stop_file: str | Path = ".ai/STOP",
     wave_timeout_s: int = 600,
     oracle_timeout_s: int = 180,
+    retry_backoff_s: float = 15.0,
+    max_transient_retries: int = 3,
 ) -> dict[str, Any]:
-    """Fresh-context unattended outer loop over `tasks.json` with crash recovery, hard budget pause & Default-FAIL."""
+    """Fresh-context unattended outer loop over `tasks.json` with crash recovery, heartbeat status, transient network auto-resume, hard budget pause & Default-FAIL."""
     root = Path(cwd).resolve()
     tpath = _resolve_under_root(tasks_path, root)
     ipath = _resolve_under_root(inbox_path, root)
     dpath = _resolve_under_root(digest_path, root)
+    hpath = _resolve_under_root(heartbeat_path, root)
     spath = _resolve_under_root(stop_file, root)
+
+    if hpath.resolve() in {tpath.resolve(), ipath.resolve(), dpath.resolve(), spath.resolve()}:
+        raise ValueError(f"heartbeat_path {hpath} must not collide with tasks/inbox/digest/stop files")
+    backoff_s = float(retry_backoff_s)
+    if not math.isfinite(backoff_s) or backoff_s < 0.0 or backoff_s > 3600.0:
+        raise ValueError(f"retry_backoff_s must be a finite number in [0, 3600], got {retry_backoff_s!r}")
 
     reclaimed = _reclaim_stale_in_progress(tpath)
     waves_run = 0
+    transient_retries_total = 0
+    transient_by_task: dict[str, int] = {}
+    wave_durations: list[float] = []
     stop_reason = "queue_empty"
     receipts_dir = tpath.parent / "wave_receipts"
     receipts_dir.mkdir(parents=True, exist_ok=True)
+    max_t_retries = max(0, int(max_transient_retries))
+
+    hb: dict[str, Any] = {
+        "schema_version": 1,
+        "pid": os.getpid(),
+        "status": "running",
+        "started_at": _utc_now(),
+        "updated_at": _utc_now(),
+        "active_task_id": None,
+        "waves_run": 0,
+        "transient_retries": 0,
+        "wave_durations_s": [],
+        "last_event": f"started (reclaimed_in_progress={reclaimed})",
+        "stop_reason": None,
+    }
+
+    def _write_hb(event: str, *, active_task_id: str | None = None, status: str = "running", final_reason: str | None = None) -> None:
+        hb["status"] = status
+        hb["updated_at"] = _utc_now()
+        hb["active_task_id"] = active_task_id
+        hb["waves_run"] = waves_run
+        hb["transient_retries"] = transient_retries_total
+        hb["wave_durations_s"] = wave_durations[-50:]
+        hb["last_event"] = redact_text(event)[:240]
+        hb["stop_reason"] = final_reason
+        _atomic_write_json(hpath, hb)
+
+    _write_hb(hb["last_event"])
 
     while waves_run < max(1, int(max_waves)):
         if spath.exists():
@@ -629,8 +840,10 @@ def run_sleep_loop(
             t_ref["updated_at"] = _utc_now()
             _atomic_write_json(tpath, fresh_data)
 
-        waves_run += 1
-        spend_file = receipts_dir / f".{tid}_wave{waves_run}.spend"
+        wave_t0 = time.monotonic()
+        attempt_idx = waves_run + 1
+        _write_hb(f"running wave {attempt_idx} task {tid}", active_task_id=tid)
+        spend_file = receipts_dir / f".{tid}_wave{attempt_idx}_{transient_retries_total}.spend"
         if spend_file.exists():
             spend_file.unlink()
 
@@ -669,11 +882,28 @@ def run_sleep_loop(
                 pass
 
         if worker_err:
+            if _is_transient_worker_error(worker_err) and transient_by_task.get(tid, 0) < max_t_retries:
+                transient_by_task[tid] = transient_by_task.get(tid, 0) + 1
+                transient_retries_total += 1
+                _requeue_transient_task(tpath, tid, worker_err, spent_usd=wave_spend)
+                _write_hb(
+                    f"transient error on {tid} (retry {transient_by_task[tid]}/{max_t_retries} after {backoff_s:.0f}s): {worker_err}",
+                    active_task_id=tid,
+                )
+                if _sleep_interruptible(backoff_s, spath):
+                    stop_reason = "stop_file"
+                    break
+                continue
+            waves_run += 1
+            wave_durations.append(round(max(0.001, time.monotonic() - wave_t0), 3))
             fail_task(tpath, tid, reason=worker_err, inbox_path=ipath, spent_usd=wave_spend)
+            _write_hb(f"wave {waves_run} {tid} worker failed", active_task_id=None)
             continue
 
+        waves_run += 1
         oracle_cmd = str(task.get("oracle_cmd") or "").strip()
         if not oracle_cmd:
+            wave_durations.append(round(max(0.001, time.monotonic() - wave_t0), 3))
             fail_task(
                 tpath,
                 tid,
@@ -681,6 +911,7 @@ def run_sleep_loop(
                 inbox_path=ipath,
                 spent_usd=wave_spend,
             )
+            _write_hb(f"wave {waves_run} {tid} missing oracle_cmd", active_task_id=None)
             continue
 
         oracle_ok = False
@@ -715,19 +946,25 @@ def run_sleep_loop(
                 "recorded_at": _utc_now(),
             },
         )
+        wave_durations.append(round(max(0.001, time.monotonic() - wave_t0), 2))
 
         if oracle_ok:
             complete_task(tpath, tid, receipt_path=str(rec_file), spent_usd=wave_spend)
+            _write_hb(f"wave {waves_run} {tid} DONE", active_task_id=None)
         else:
             fail_task(tpath, tid, reason=oracle_msg, inbox_path=ipath, spent_usd=wave_spend)
+            _write_hb(f"wave {waves_run} {tid} oracle FAIL", active_task_id=None)
     else:
         # Distinguish cleanly between hitting max_waves while work remains vs finishing on the exact last wave
         stop_reason = "max_waves" if get_ready_tasks(load_tasks(tpath)) else "queue_empty"
 
+    _write_hb(f"stopped ({stop_reason})", active_task_id=None, status="idle", final_reason=stop_reason)
     md, summary = build_morning_digest(tpath, ipath)
     _atomic_write_text(dpath, md)
     summary["waves_run"] = waves_run
     summary["reclaimed_in_progress"] = reclaimed
+    summary["transient_retries"] = transient_retries_total
     summary["stop_reason"] = stop_reason
     summary["digest_path"] = str(dpath)
+    summary["heartbeat_path"] = str(hpath)
     return summary

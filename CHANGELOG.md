@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.2.0] - 2026-12-27
+
+- **Live 1-screen status & velocity board (`askit status`, `build_live_status`):** inspects `.ai/tasks.json`, `.ai/inbox.jsonl`, and `.ai/heartbeat.json` in `<50ms` (zero LLM calls) to show live runner PID state (`RUNNING` / `STALE_CRASHED` / `IDLE`), active task, queue counts, wave velocity (`waves/hr`, avg wave duration), budget usage, transient retries, and open decisions.
+- **Network-resilient auto-resume in `askit sleep-loop`:** writes `.ai/heartbeat.json` atomically across wave lifecycle transitions and automatically backs off & retries transient network/VPN/5xx/429 worker failures (`--retry-backoff-s`, `--max-transient-retries`, `.ai/STOP`-interruptible) without burning task `attempts` or creating false escalation tickets.
+
 ## [2.1.1] - 2026-12-26
 
 - **Locale-independent `askit inbox resolve --action` (`agent_session_kit/overnight.py`, `cli.py`):** added explicit `--action {auto,retry,skip,none}` (`action` persisted on resolved tickets) so custom/non-English `--choice` text deterministically unblocks (`retry`), skips (`skip`), or leaves untouched (`none`) tasks in `tasks.json` without relying on English string-prefix matching.

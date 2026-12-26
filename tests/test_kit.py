@@ -1411,6 +1411,68 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(r_skip["action"], "skip")
             self.assertEqual([t for t in load_tasks(tasks_p)["tasks"] if t["id"] == "T5"][0]["status"], "skipped")
 
+            # v2.2.0: transient network auto-resume (2 transient failures auto-recover without burning attempts) + live status board
+            from agent_session_kit.overnight import build_live_status
+
+            hb_p = root / ".ai" / "heartbeat.json"
+            tasks2_p = root / ".ai" / "tasks2.json"
+            inbox2_p = root / ".ai" / "inbox2.jsonl"
+            digest2_p = root / ".ai" / "digest2.md"
+            init_tasks(tasks2_p, budget_usd=5.0)
+            add_task(
+                tasks2_p,
+                task_id="NET1",
+                title="Flaky network recovery",
+                goal="Recover after 2 transient VPN glitches",
+                oracle_cmd="test -s net1.ok",
+                max_attempts=1,
+            )
+            net_worker = (
+                "python3 -c \"import pathlib, sys; "
+                "c = pathlib.Path('tries.txt'); "
+                "n = int(c.read_text()) + 1 if c.exists() else 1; "
+                "c.write_text(str(n)); "
+                "sys.stderr.write('HTTP 502 Bad Gateway: connection reset\\n') if n <= 2 else pathlib.Path('net1.ok').write_text('ok\\n'); "
+                "sys.exit(1 if n <= 2 else 0)\""
+            )
+            s_net = run_sleep_loop(
+                tasks_path=tasks2_p,
+                inbox_path=inbox2_p,
+                digest_path=digest2_p,
+                heartbeat_path=hb_p,
+                worker_cmd=net_worker,
+                cwd=root,
+                max_waves=2,
+                retry_backoff_s=0.0,
+                max_transient_retries=3,
+            )
+            self.assertEqual(s_net["done"], 1)
+            self.assertEqual(s_net["blocked"], 0)
+            self.assertEqual(s_net["transient_retries"], 2)
+            self.assertEqual(s_net["waves_run"], 1)
+            self.assertTrue(hb_p.is_file())
+            st_md, st_sum = build_live_status(tasks2_p, inbox2_p, hb_p)
+            self.assertEqual(st_sum["runner_state"], "IDLE")
+            self.assertEqual(st_sum["done"], 1)
+            self.assertEqual(st_sum["transient_retries"], 2)
+            self.assertGreater(st_sum["waves_per_hour"], 0.0)
+            self.assertIn("# Live Runner Status", st_md)
+
+            # Disprover regressions: permanent syntax/cert errors NOT retried; HTTP/1.1 429 & Connection refused ARE retried;
+            # non-finite backoff & heartbeat/tasks path collision rejected before writing!
+            from agent_session_kit.overnight import _is_transient_worker_error
+
+            self.assertFalse(_is_transient_worker_error("SyntaxError: unexpected EOF while parsing"))
+            self.assertFalse(_is_transient_worker_error("SSLError: CERTIFICATE_VERIFY_FAILED"))
+            self.assertFalse(_is_transient_worker_error("unit test timed out"))
+            self.assertTrue(_is_transient_worker_error("Connection refused"))
+            self.assertTrue(_is_transient_worker_error("HTTP/1.1 429 Too Many Requests"))
+            self.assertTrue(_is_transient_worker_error("HTTP 500 Internal Server Error"))
+            with self.assertRaises(ValueError):
+                run_sleep_loop(tasks_path=tasks2_p, heartbeat_path=tasks2_p, worker_cmd="true", cwd=root)
+            with self.assertRaises(ValueError):
+                run_sleep_loop(tasks_path=tasks2_p, heartbeat_path=hb_p, worker_cmd="true", cwd=root, retry_backoff_s=float("inf"))
+
 
 if __name__ == "__main__":
     unittest.main()

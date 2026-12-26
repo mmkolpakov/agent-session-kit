@@ -88,8 +88,8 @@ Convert is lossy by nature: provider-signed thinking blocks, encrypted reasoning
 | `backup` / `list` / `search` | Redacted Markdown archive in a private local Git repository |
 | `handoff` | Compact cross-agent Markdown summary (`--view author|blind`, optional read-only `--ledger`/`--notices` JSON from `aek`, `--out -` piping) |
 | `convert` | Best-effort JSONL conversion across Codex, Claude Code, Qwen Code, and GigaCode |
-| `tasks` / `inbox` / `digest` | Overnight disk continuity: `flock`-locked JSON DAG task queue (`.ai/tasks.json`), non-blocking decision inbox (`.ai/inbox.jsonl`), and 1-screen morning summary |
-| `sleep-loop` | Vendor-agnostic fresh-context outer loop over `tasks.json` with crash recovery, `.ai/STOP`, hard budget cap, and Default-FAIL completion check |
+| `tasks` / `inbox` / `digest` / `status` | Overnight disk continuity: `flock`-locked JSON DAG task queue (`.ai/tasks.json`), non-blocking decision inbox (`.ai/inbox.jsonl`), 1-screen morning digest, and live runner/velocity status board |
+| `sleep-loop` | Vendor-agnostic fresh-context outer loop over `tasks.json` with crash recovery, `.ai/heartbeat.json`, transient network auto-resume, `.ai/STOP`, hard budget cap, and Default-FAIL completion check |
 | `doctor` | Checks local session directories, archive permissions, pre-commit secret hook, and backup timer |
 
 Run `askit --help` or `askit <command> --help` for flags.

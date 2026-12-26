@@ -24,10 +24,12 @@ from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
 from .overnight import (
     DEFAULT_DIGEST_FILE,
+    DEFAULT_HEARTBEAT_FILE,
     DEFAULT_INBOX_FILE,
     DEFAULT_TASKS_FILE,
     add_inbox_ticket,
     add_task,
+    build_live_status,
     build_morning_digest,
     complete_task,
     fail_task,
@@ -367,11 +369,21 @@ def _cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_status(args: argparse.Namespace) -> int:
+    md, summary = build_live_status(args.tasks, args.inbox, args.heartbeat)
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print(md, end="")
+    return 0
+
+
 def _cmd_sleep_loop(args: argparse.Namespace) -> int:
     summary = run_sleep_loop(
         tasks_path=args.tasks,
         inbox_path=args.inbox,
         digest_path=args.digest,
+        heartbeat_path=args.heartbeat,
         worker_cmd=args.worker_cmd,
         cwd=args.cwd,
         max_waves=args.max_waves,
@@ -379,6 +391,8 @@ def _cmd_sleep_loop(args: argparse.Namespace) -> int:
         stop_file=args.stop_file,
         wave_timeout_s=args.wave_timeout,
         oracle_timeout_s=args.oracle_timeout,
+        retry_backoff_s=args.retry_backoff_s,
+        max_transient_retries=args.max_transient_retries,
     )
     if args.json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -386,7 +400,7 @@ def _cmd_sleep_loop(args: argparse.Namespace) -> int:
         print(
             f"sleep-loop stopped ({summary['stop_reason']}): waves={summary['waves_run']} "
             f"done={summary['done']}/{summary['total']} blocked={summary['blocked']} "
-            f"digest={summary['digest_path']}"
+            f"transient_retries={summary.get('transient_retries', 0)} digest={summary['digest_path']}"
         )
     return 0
 
@@ -583,11 +597,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_dg.add_argument("--json", action="store_true")
     p_dg.set_defaults(func=_cmd_digest)
 
+    # status (1-screen live runner, queue & velocity board)
+    p_st = sub.add_parser("status", help="Show 1-screen live runner status, wave velocity, queue counts, budget, and open decisions.")
+    p_st.add_argument("--tasks", default=DEFAULT_TASKS_FILE)
+    p_st.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_st.add_argument("--heartbeat", default=DEFAULT_HEARTBEAT_FILE)
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=_cmd_status)
+
     # sleep-loop (vendor-agnostic fresh-context outer loop)
-    p_sl = sub.add_parser("sleep-loop", help="Run a fresh-context unattended outer loop over tasks.json with hard budget pause & Default-FAIL.")
+    p_sl = sub.add_parser("sleep-loop", help="Run a fresh-context unattended outer loop over tasks.json with heartbeat status, transient network auto-resume, hard budget pause & Default-FAIL.")
     p_sl.add_argument("--tasks", default=DEFAULT_TASKS_FILE)
     p_sl.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
     p_sl.add_argument("--digest", default=DEFAULT_DIGEST_FILE)
+    p_sl.add_argument("--heartbeat", default=DEFAULT_HEARTBEAT_FILE)
     p_sl.add_argument("--worker-cmd", required=True, help="Shell command run in a fresh process per wave (reads ASKIT_TASK_* env vars).")
     p_sl.add_argument("--cwd", default=".")
     p_sl.add_argument("--max-waves", type=int, default=10)
@@ -595,6 +618,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sl.add_argument("--stop-file", default=".ai/STOP")
     p_sl.add_argument("--wave-timeout", type=int, default=600)
     p_sl.add_argument("--oracle-timeout", type=int, default=180)
+    p_sl.add_argument("--retry-backoff-s", type=float, default=15.0, help="Seconds to wait before auto-retrying a transient network/5xx worker failure (0 disables delay).")
+    p_sl.add_argument("--max-transient-retries", type=int, default=3, help="Max transient network auto-retries per task without burning attempts (0 disables).")
     p_sl.add_argument("--json", action="store_true")
     p_sl.set_defaults(func=_cmd_sleep_loop)
 
