@@ -342,8 +342,14 @@ def _cmd_inbox_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_inbox_resolve(args: argparse.Namespace) -> int:
-    tk = resolve_inbox_ticket(args.inbox, args.ticket_id, args.choice, tasks_path=args.tasks)
-    print(f"Resolved `{tk['ticket_id']}` -> {tk['choice']}")
+    tk = resolve_inbox_ticket(
+        args.inbox,
+        args.ticket_id,
+        args.choice,
+        tasks_path=args.tasks,
+        action=args.action,
+    )
+    print(f"Resolved `{tk['ticket_id']}` -> {tk['choice']} (action={tk.get('action', 'none')})")
     return 0
 
 
@@ -559,8 +565,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ir = in_sub.add_parser("resolve", help="Resolve an escalation ticket with a chosen option.")
     p_ir.add_argument("ticket_id")
     p_ir.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
-    p_ir.add_argument("--tasks", default=DEFAULT_TASKS_FILE, help="Optional tasks.json to unblock/skip on retry/defer choices.")
+    p_ir.add_argument("--tasks", default=DEFAULT_TASKS_FILE, help="Optional tasks.json to update according to --action.")
     p_ir.add_argument("--choice", required=True)
+    p_ir.add_argument(
+        "--action",
+        choices=("auto", "retry", "skip", "none"),
+        default="auto",
+        help="Explicit task state transition (default: auto infers retry/skip from choice prefix; pass retry|skip|none for locale-independent choices).",
+    )
     p_ir.set_defaults(func=_cmd_inbox_resolve)
 
     # digest (1-screen 07:00 morning summary)

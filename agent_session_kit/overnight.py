@@ -350,15 +350,33 @@ def load_inbox(inbox_path: str | Path) -> list[dict[str, Any]]:
     return [tickets[tid] for tid in order]
 
 
+VALID_INBOX_ACTIONS = ("auto", "retry", "skip", "none")
+
+
 def resolve_inbox_ticket(
     inbox_path: str | Path,
     ticket_id: str,
     choice: str,
     *,
     tasks_path: str | Path | None = None,
+    action: str = "auto",
 ) -> dict[str, Any]:
     p = Path(inbox_path)
     choice_s = choice.strip()
+    act = (action or "auto").strip().lower()
+    if act not in VALID_INBOX_ACTIONS:
+        raise ValueError(f"Invalid inbox action {action!r}; expected one of {VALID_INBOX_ACTIONS}")
+    if act == "auto":
+        low = choice_s.lower()
+        if low.startswith("retry"):
+            effective_action = "retry"
+        elif low.startswith("defer") or low.startswith("skip"):
+            effective_action = "skip"
+        else:
+            effective_action = "none"
+    else:
+        effective_action = act
+
     with _file_lock(p):
         items = load_inbox(p)
         target = None
@@ -370,14 +388,14 @@ def resolve_inbox_ticket(
             raise KeyError(f"Inbox ticket {ticket_id!r} not found")
         target["status"] = "resolved"
         target["choice"] = choice_s
+        target["action"] = effective_action
         target["resolved_at"] = _utc_now()
         with open(p, "a", encoding="utf-8") as f:
             f.write(json.dumps(target, ensure_ascii=False) + "\n")
 
     # Optionally reflect resolution back into tasks.json so human choices take effect
-    if tasks_path is not None and Path(tasks_path).is_file():
+    if tasks_path is not None and effective_action in ("retry", "skip") and Path(tasks_path).is_file():
         tp = Path(tasks_path)
-        low = choice_s.lower()
         with _file_lock(tp):
             data = load_tasks(tp)
             try:
@@ -385,14 +403,14 @@ def resolve_inbox_ticket(
             except KeyError:
                 t = None
             if t is not None and t.get("status") == "blocked":
-                if low.startswith("retry"):
+                if effective_action == "retry":
                     t["status"] = "pending"
                     t["attempts"] = 0
                     t["last_error"] = None
                     t["updated_at"] = _utc_now()
                     data["updated_at"] = _utc_now()
                     _atomic_write_json(tp, data)
-                elif low.startswith("defer") or low.startswith("skip"):
+                elif effective_action == "skip":
                     t["status"] = "skipped"
                     t["updated_at"] = _utc_now()
                     data["updated_at"] = _utc_now()

@@ -1387,6 +1387,30 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(s_bud["stop_reason"], "budget_hard_pause")
             self.assertAlmostEqual(s_bud["spent_usd"], 1.25, places=4)
 
+            # Locale-independent explicit --action on inbox resolve (retry / skip / none / invalid)
+            from agent_session_kit.overnight import add_inbox_ticket, fail_task
+
+            add_task(tasks_p, task_id="T5", title="Locale action test", goal="g", oracle_cmd="false", max_attempts=1)
+            _, tk5 = fail_task(tasks_p, "T5", reason="boom", inbox_path=inbox_p)
+            assert tk5 is not None
+            with self.assertRaises(ValueError):
+                resolve_inbox_ticket(inbox_p, tk5["ticket_id"], "invalid", tasks_path=tasks_p, action="bogus")
+            # Explicit action="none" leaves blocked task blocked
+            r_none = resolve_inbox_ticket(inbox_p, tk5["ticket_id"], "оставить на подумать", tasks_path=tasks_p, action="none")
+            self.assertEqual(r_none["action"], "none")
+            self.assertEqual([t for t in load_tasks(tasks_p)["tasks"] if t["id"] == "T5"][0]["status"], "blocked")
+            # Explicit action="retry" unblocks even with non-English choice
+            tk5b = add_inbox_ticket(inbox_p, task_id="T5", question="Retry?", options=["повторить", "отложить"])
+            r_retry = resolve_inbox_ticket(inbox_p, tk5b["ticket_id"], "повторить", tasks_path=tasks_p, action="retry")
+            self.assertEqual(r_retry["action"], "retry")
+            self.assertEqual([t for t in load_tasks(tasks_p)["tasks"] if t["id"] == "T5"][0]["status"], "pending")
+            # Re-block and skip with explicit action="skip" and non-English choice
+            _, tk5c = fail_task(tasks_p, "T5", reason="boom2", inbox_path=inbox_p)
+            assert tk5c is not None
+            r_skip = resolve_inbox_ticket(inbox_p, tk5c["ticket_id"], "отложить до понедельника", tasks_path=tasks_p, action="skip")
+            self.assertEqual(r_skip["action"], "skip")
+            self.assertEqual([t for t in load_tasks(tasks_p)["tasks"] if t["id"] == "T5"][0]["status"], "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()

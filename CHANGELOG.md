@@ -2,6 +2,10 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.1.1] - 2026-12-26
+
+- **Locale-independent `askit inbox resolve --action` (`agent_session_kit/overnight.py`, `cli.py`):** added explicit `--action {auto,retry,skip,none}` (`action` persisted on resolved tickets) so custom/non-English `--choice` text deterministically unblocks (`retry`), skips (`skip`), or leaves untouched (`none`) tasks in `tasks.json` without relying on English string-prefix matching.
+
 ## [2.1.0] - 2026-12-26
 
 - **Sleep-safe overnight continuity primitives (`agent_session_kit/overnight.py`, `askit tasks|inbox|digest|sleep-loop`):**
