@@ -1259,6 +1259,134 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
         for name, _pat, _repl in SECRET_RULES:
             self.assertIn(repr(name), PRE_COMMIT_HOOK_SCRIPT)
 
+    def test_sleep_safe_tasks_inbox_digest_and_outer_loop(self) -> None:
+        from agent_session_kit.overnight import (
+            add_task,
+            build_morning_digest,
+            complete_task,
+            get_ready_tasks,
+            init_tasks,
+            load_inbox,
+            load_tasks,
+            resolve_inbox_ticket,
+            run_sleep_loop,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks_p = root / ".ai" / "tasks.json"
+            inbox_p = root / ".ai" / "inbox.jsonl"
+            digest_p = root / ".ai" / "digest.md"
+
+            init_tasks(tasks_p, budget_usd=5.0)
+            # T1 succeeds on wave 1; T2 depends on T1 and fails twice -> auto-blocks into inbox; T3 independent succeeds!
+            add_task(
+                tasks_p,
+                task_id="T1",
+                title="Generate artifact",
+                goal="Create t1.txt",
+                oracle_cmd="test -s t1.txt",
+                max_attempts=2,
+            )
+            add_task(
+                tasks_p,
+                task_id="T2",
+                title="Flaky dependent step",
+                goal="Should fail oracle twice and escalate without blocking T3",
+                oracle_cmd="false",
+                depends_on=["T1"],
+                max_attempts=2,
+            )
+            add_task(
+                tasks_p,
+                task_id="T3",
+                title="Independent step",
+                goal="Create t3.txt",
+                oracle_cmd="test -s t3.txt",
+                max_attempts=2,
+            )
+
+            # Before T1 is done, T2 is NOT ready (DAG enforced)
+            ready_ids = [t["id"] for t in get_ready_tasks(load_tasks(tasks_p))]
+            self.assertEqual(ready_ids, ["T1", "T3"])
+
+            # Default-FAIL: cannot close T1 without passing receipt
+            with self.assertRaises(ValueError):
+                complete_task(tasks_p, "T1")
+
+            # Run unattended fresh-context sleep-loop
+            worker_cmd = (
+                "python3 -c \"import os, pathlib; "
+                "tid=os.environ['ASKIT_TASK_ID']; "
+                "pathlib.Path(tid.lower() + '.txt').write_text('ok\\n')\""
+            )
+            summary = run_sleep_loop(
+                tasks_path=tasks_p,
+                inbox_path=inbox_p,
+                digest_path=digest_p,
+                worker_cmd=worker_cmd,
+                cwd=root,
+                max_waves=6,
+            )
+            self.assertEqual(summary["done"], 2)
+            self.assertEqual(summary["blocked"], 1)
+            self.assertEqual(summary["open_tickets"], 1)
+            self.assertEqual(summary["stop_reason"], "queue_empty")
+            self.assertTrue(digest_p.is_file())
+
+            # Inbox has 1 open escalation ticket for T2; resolving with retry unblocks T2 in tasks.json
+            tickets = load_inbox(inbox_p)
+            self.assertEqual(len(tickets), 1)
+            self.assertEqual(tickets[0]["task_id"], "T2")
+            self.assertGreaterEqual(len(tickets[0]["options"]), 2)
+            resolve_inbox_ticket(inbox_p, tickets[0]["ticket_id"], tickets[0]["options"][0], tasks_path=tasks_p)
+            md, s2 = build_morning_digest(tasks_p, inbox_p)
+            self.assertEqual(s2["open_tickets"], 0)
+            self.assertIn("## DONE", md)
+            self.assertIn("T1", md)
+            self.assertIn("T3", md)
+            t2_after = [t for t in load_tasks(tasks_p)["tasks"] if t["id"] == "T2"][0]
+            self.assertEqual(t2_after["status"], "pending")
+            self.assertEqual(t2_after["attempts"], 0)
+
+            # Disprover regressions: unknown dependency rejected; cross-task receipt rejected; stale in_progress reclaimed; wave spend triggers budget pause
+            with self.assertRaises(ValueError):
+                add_task(tasks_p, task_id="TBAD", title="Bad dep", goal="x", depends_on=["NO_SUCH_TASK"])
+
+            fake_other_rec = root / ".ai" / "wave_receipts" / "T1_wave1.json"
+            with self.assertRaises(ValueError):
+                complete_task(tasks_p, "T2", receipt_path=str(fake_other_rec))
+
+            # Mark T2 stale in_progress and test crash recovery + wave spend accounting
+            t_data = load_tasks(tasks_p)
+            for t in t_data["tasks"]:
+                if t["id"] == "T2":
+                    t["status"] = "in_progress"
+                    t["oracle_cmd"] = "test -s t2.txt"
+            t_data["budget_usd"] = 1.0
+            t_data["spent_usd"] = 0.0
+            tasks_p.write_text(json.dumps(t_data), encoding="utf-8")
+            add_task(tasks_p, task_id="T4", title="Blocked by wave spend", goal="noop", oracle_cmd="true")
+
+            spend_worker = (
+                "python3 -c \"import os, pathlib; "
+                "tid=os.environ['ASKIT_TASK_ID']; "
+                "pathlib.Path(tid.lower() + '.txt').write_text('ok\\n'); "
+                "pathlib.Path(os.environ['ASKIT_TASK_SPEND_FILE']).write_text('1.25\\n')\""
+            )
+            s_bud = run_sleep_loop(
+                tasks_path=".ai/tasks.json",
+                inbox_path=".ai/inbox.jsonl",
+                digest_path=".ai/digest.md",
+                worker_cmd=spend_worker,
+                cwd=root,
+                max_waves=4,
+            )
+            self.assertEqual(s_bud["reclaimed_in_progress"], 1)
+            self.assertEqual(s_bud["waves_run"], 1)
+            self.assertEqual(s_bud["stop_reason"], "budget_hard_pause")
+            self.assertAlmostEqual(s_bud["spent_usd"], 1.25, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

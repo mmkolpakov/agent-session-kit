@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import stat
 import subprocess
@@ -21,6 +22,22 @@ from .archive import (
 )
 from .bundle import BundleError, pack_session, restore_bundle
 from .convert import CONVERTIBLE_SOURCES, CONVERTIBLE_TARGETS, convert_session
+from .overnight import (
+    DEFAULT_DIGEST_FILE,
+    DEFAULT_INBOX_FILE,
+    DEFAULT_TASKS_FILE,
+    add_inbox_ticket,
+    add_task,
+    build_morning_digest,
+    complete_task,
+    fail_task,
+    get_ready_tasks,
+    init_tasks,
+    load_inbox,
+    load_tasks,
+    resolve_inbox_ticket,
+    run_sleep_loop,
+)
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
@@ -237,6 +254,137 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tasks_init(args: argparse.Namespace) -> int:
+    data = init_tasks(args.file, budget_usd=args.budget_usd, force=args.force)
+    print(f"Initialized task ledger {args.file} (budget=${data['budget_usd']:.2f}, tasks={len(data['tasks'])})")
+    return 0
+
+
+def _cmd_tasks_add(args: argparse.Namespace) -> int:
+    entry = add_task(
+        args.file,
+        task_id=args.id,
+        title=args.title,
+        goal=args.goal,
+        oracle_cmd=args.oracle_cmd,
+        depends_on=args.depends_on,
+        max_attempts=args.max_attempts,
+        budget_usd=args.budget_usd,
+    )
+    print(f"Added task `{entry['id']}` ({entry['title']})")
+    return 0
+
+
+def _cmd_tasks_ready(args: argparse.Namespace) -> int:
+    ready = get_ready_tasks(load_tasks(args.file))
+    if args.json:
+        print(json.dumps(ready, indent=2, ensure_ascii=False))
+    elif not ready:
+        print("No ready tasks.")
+    else:
+        for t in ready:
+            print(f"{t['id']}\t{t['title']}\tattempts={t['attempts']}/{t['max_attempts']}")
+    return 0
+
+
+def _cmd_tasks_complete(args: argparse.Namespace) -> int:
+    t = complete_task(
+        args.file,
+        args.task_id,
+        receipt_path=args.receipt,
+        diff_ref=args.diff_ref,
+        spent_usd=args.spent_usd,
+        allow_no_oracle=args.allow_no_oracle,
+    )
+    print(f"Completed task `{t['id']}` (status={t['status']})")
+    return 0
+
+
+def _cmd_tasks_fail(args: argparse.Namespace) -> int:
+    t, ticket = fail_task(
+        args.file,
+        args.task_id,
+        reason=args.reason,
+        inbox_path=args.inbox,
+        spent_usd=args.spent_usd,
+        diff_ref=args.diff_ref,
+    )
+    extra = f" -> escalated {ticket['ticket_id']}" if ticket else ""
+    print(f"Failed task `{t['id']}` ({t['attempts']}/{t['max_attempts']}, status={t['status']}){extra}")
+    return 0
+
+
+def _cmd_inbox_add(args: argparse.Namespace) -> int:
+    tk = add_inbox_ticket(
+        args.inbox,
+        task_id=args.task,
+        question=args.question,
+        options=args.option,
+        default_option=args.default,
+        diff_ref=args.diff_ref,
+    )
+    print(f"Queued escalation ticket `{tk['ticket_id']}` for task `{tk['task_id']}`")
+    return 0
+
+
+def _cmd_inbox_list(args: argparse.Namespace) -> int:
+    items = load_inbox(args.inbox)
+    if args.open:
+        items = [i for i in items if i.get("status") == "open"]
+    if args.json:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+    elif not items:
+        print("Inbox empty.")
+    else:
+        for i in items:
+            print(f"{i['ticket_id']}\t{i['status']}\t{i['task_id']}\t{i['question']}")
+    return 0
+
+
+def _cmd_inbox_resolve(args: argparse.Namespace) -> int:
+    tk = resolve_inbox_ticket(args.inbox, args.ticket_id, args.choice, tasks_path=args.tasks)
+    print(f"Resolved `{tk['ticket_id']}` -> {tk['choice']}")
+    return 0
+
+
+def _cmd_digest(args: argparse.Namespace) -> int:
+    md, summary = build_morning_digest(args.tasks, args.inbox)
+    if args.out:
+        out_p = os.path.expanduser(args.out)
+        os.makedirs(os.path.dirname(os.path.abspath(out_p)), exist_ok=True)
+        with open(out_p, "w", encoding="utf-8") as fh:
+            fh.write(md)
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print(md, end="")
+    return 0
+
+
+def _cmd_sleep_loop(args: argparse.Namespace) -> int:
+    summary = run_sleep_loop(
+        tasks_path=args.tasks,
+        inbox_path=args.inbox,
+        digest_path=args.digest,
+        worker_cmd=args.worker_cmd,
+        cwd=args.cwd,
+        max_waves=args.max_waves,
+        budget_usd=args.budget_usd,
+        stop_file=args.stop_file,
+        wave_timeout_s=args.wave_timeout,
+        oracle_timeout_s=args.oracle_timeout,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"sleep-loop stopped ({summary['stop_reason']}): waves={summary['waves_run']} "
+            f"done={summary['done']}/{summary['total']} blocked={summary['blocked']} "
+            f"digest={summary['digest_path']}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-session-kit",
@@ -344,6 +492,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check local session directories and archive hardening.")
     p_doc.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)
     p_doc.set_defaults(func=_cmd_doctor)
+
+    # tasks (JSON DAG feature ledger)
+    p_tk = sub.add_parser("tasks", help="Sleep-safe JSON task DAG ledger (ready queue, Default-FAIL completion, auto-escalation).")
+    tk_sub = p_tk.add_subparsers(dest="tasks_cmd", required=True)
+
+    p_ti = tk_sub.add_parser("init", help="Initialize a tasks.json ledger with a hard budget cap.")
+    p_ti.add_argument("--file", default=DEFAULT_TASKS_FILE)
+    p_ti.add_argument("--budget-usd", type=float, default=5.0)
+    p_ti.add_argument("--force", action="store_true")
+    p_ti.set_defaults(func=_cmd_tasks_init)
+
+    p_ta = tk_sub.add_parser("add", help="Add a task with goal, oracle command, and optional DAG dependencies.")
+    p_ta.add_argument("--file", default=DEFAULT_TASKS_FILE)
+    p_ta.add_argument("--id", required=True)
+    p_ta.add_argument("--title", required=True)
+    p_ta.add_argument("--goal", required=True)
+    p_ta.add_argument("--oracle-cmd", default="")
+    p_ta.add_argument("--depends-on", action="append", default=[])
+    p_ta.add_argument("--max-attempts", type=int, default=3)
+    p_ta.add_argument("--budget-usd", type=float, default=None)
+    p_ta.set_defaults(func=_cmd_tasks_add)
+
+    p_tr = tk_sub.add_parser("ready", help="List unblocked pending tasks ready for fresh-context execution.")
+    p_tr.add_argument("--file", default=DEFAULT_TASKS_FILE)
+    p_tr.add_argument("--json", action="store_true")
+    p_tr.set_defaults(func=_cmd_tasks_ready)
+
+    p_tc = tk_sub.add_parser("complete", help="Mark a task done under Default-FAIL (requires passing receipt when oracle_cmd is set).")
+    p_tc.add_argument("task_id")
+    p_tc.add_argument("--file", default=DEFAULT_TASKS_FILE)
+    p_tc.add_argument("--receipt", default=None)
+    p_tc.add_argument("--diff-ref", default=None)
+    p_tc.add_argument("--spent-usd", type=float, default=0.0)
+    p_tc.add_argument("--allow-no-oracle", action="store_true")
+    p_tc.set_defaults(func=_cmd_tasks_complete)
+
+    p_tf = tk_sub.add_parser("fail", help="Record a failed attempt; auto-escalates to inbox.jsonl at max_attempts.")
+    p_tf.add_argument("task_id")
+    p_tf.add_argument("--file", default=DEFAULT_TASKS_FILE)
+    p_tf.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_tf.add_argument("--reason", required=True)
+    p_tf.add_argument("--diff-ref", default=None)
+    p_tf.add_argument("--spent-usd", type=float, default=0.0)
+    p_tf.set_defaults(func=_cmd_tasks_fail)
+
+    # inbox (non-blocking async escalation queue)
+    p_in = sub.add_parser("inbox", help="Non-blocking async escalation inbox (2-3 concrete options + safe default).")
+    in_sub = p_in.add_subparsers(dest="inbox_cmd", required=True)
+
+    p_ia = in_sub.add_parser("add", help="Append an escalation ticket without blocking execution.")
+    p_ia.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_ia.add_argument("--task", required=True)
+    p_ia.add_argument("--question", required=True)
+    p_ia.add_argument("--option", action="append", required=True)
+    p_ia.add_argument("--default", default="")
+    p_ia.add_argument("--diff-ref", default=None)
+    p_ia.set_defaults(func=_cmd_inbox_add)
+
+    p_il = in_sub.add_parser("list", help="List inbox tickets.")
+    p_il.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_il.add_argument("--open", action="store_true")
+    p_il.add_argument("--json", action="store_true")
+    p_il.set_defaults(func=_cmd_inbox_list)
+
+    p_ir = in_sub.add_parser("resolve", help="Resolve an escalation ticket with a chosen option.")
+    p_ir.add_argument("ticket_id")
+    p_ir.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_ir.add_argument("--tasks", default=DEFAULT_TASKS_FILE, help="Optional tasks.json to unblock/skip on retry/defer choices.")
+    p_ir.add_argument("--choice", required=True)
+    p_ir.set_defaults(func=_cmd_inbox_resolve)
+
+    # digest (1-screen 07:00 morning summary)
+    p_dg = sub.add_parser("digest", help="Generate a 1-screen morning digest from tasks.json and inbox.jsonl.")
+    p_dg.add_argument("--tasks", default=DEFAULT_TASKS_FILE)
+    p_dg.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_dg.add_argument("--out", default=None)
+    p_dg.add_argument("--json", action="store_true")
+    p_dg.set_defaults(func=_cmd_digest)
+
+    # sleep-loop (vendor-agnostic fresh-context outer loop)
+    p_sl = sub.add_parser("sleep-loop", help="Run a fresh-context unattended outer loop over tasks.json with hard budget pause & Default-FAIL.")
+    p_sl.add_argument("--tasks", default=DEFAULT_TASKS_FILE)
+    p_sl.add_argument("--inbox", default=DEFAULT_INBOX_FILE)
+    p_sl.add_argument("--digest", default=DEFAULT_DIGEST_FILE)
+    p_sl.add_argument("--worker-cmd", required=True, help="Shell command run in a fresh process per wave (reads ASKIT_TASK_* env vars).")
+    p_sl.add_argument("--cwd", default=".")
+    p_sl.add_argument("--max-waves", type=int, default=10)
+    p_sl.add_argument("--budget-usd", type=float, default=None)
+    p_sl.add_argument("--stop-file", default=".ai/STOP")
+    p_sl.add_argument("--wave-timeout", type=int, default=600)
+    p_sl.add_argument("--oracle-timeout", type=int, default=180)
+    p_sl.add_argument("--json", action="store_true")
+    p_sl.set_defaults(func=_cmd_sleep_loop)
 
     return parser
 

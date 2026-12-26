@@ -2,6 +2,13 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.1.0] - 2026-12-26
+
+- **Sleep-safe overnight continuity primitives (`agent_session_kit/overnight.py`, `askit tasks|inbox|digest|sleep-loop`):**
+  - Added dependency-aware JSON task ledger (`askit tasks init|add|ready|complete|fail`) with Default-FAIL completion (requires passing JSON receipt when `oracle_cmd` is set) and automatic escalation at `max_attempts`.
+  - Added non-blocking async escalation inbox (`askit inbox add|list|resolve`, append-only `inbox.jsonl` with 2–3 concrete options and a safe default) so unattended loops advance to the next `ready` task instead of blocking on a human.
+  - Added 1-screen morning summary (`askit digest`) and vendor-agnostic fresh-context outer loop (`askit sleep-loop`) with hard 100% budget pause and `.ai/STOP` support, with zero gateway or sibling-repo coupling.
+
 ## [2.0.0] - 2026-12-26
 
 - **Breaking — strict single-responsibility trim (~66% code reduction):** removed duplicated evidence/verification modules and commodity wrappers so `agent-session-kit` focuses exclusively on cross-agent session portability (`pack`, `restore`, `backup`, `list`, `search`, `handoff`, `convert`, `doctor` across Antigravity, Codex CLI, Claude Code, Qwen Code CLI, and GigaCode CLI):
