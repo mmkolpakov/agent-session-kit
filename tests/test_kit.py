@@ -1473,6 +1473,27 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_sleep_loop(tasks_path=tasks2_p, heartbeat_path=hb_p, worker_cmd="true", cwd=root, retry_backoff_s=float("inf"))
 
+    def test_v221_prompt_hook_fail_open_and_doctor_hook_check(self) -> None:
+        from agent_session_kit.cli import check_client_hooks, main as cli_main
+
+        rc = cli_main(["prompt-hook", "--format", "claude"])
+        self.assertEqual(rc, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            claude_dir = td / ".claude"
+            claude_dir.mkdir(parents=True)
+            (claude_dir / "settings.json").write_text(
+                json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": "askit prompt-hook --format claude"}]}]}}),
+                encoding="utf-8",
+            )
+            warns = check_client_hooks(str(td))
+            self.assertEqual(len(warns), 1)
+            self.assertIn("prompt-hook", warns[0])
+
+            (claude_dir / "settings.json").write_text(json.dumps({"hooks": {}}), encoding="utf-8")
+            self.assertEqual(check_client_hooks(str(td)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

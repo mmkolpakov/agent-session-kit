@@ -253,6 +253,50 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         t_state = f"enabled={en or 'not-installed'}, active={ac or 'inactive'}"
         print(f"\nBackup timer (systemd --user): {t_state}")
 
+    # Check Claude / Cursor hook configs for deprecated or dangling askit prompt-hook entries
+    hook_issues = check_client_hooks()
+    if hook_issues:
+        print("\nClient hook warnings:")
+        for w in hook_issues:
+            print(f"  - [WARN] {w}")
+    else:
+        print("\nClient hooks: OK (no deprecated/dangling askit hooks detected)")
+
+    return 0
+
+
+def check_client_hooks(home: str | None = None) -> list[str]:
+    """Inspect ~/.claude/settings.json and ~/.cursor/hooks.json for deprecated askit hook commands."""
+    base = os.path.expanduser(home or "~")
+    warnings: list[str] = []
+    for rel in (".claude/settings.json", ".cursor/hooks.json"):
+        p = os.path.join(base, rel)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        if "prompt-hook" in raw and ("askit" in raw or "agent-session-kit" in raw):
+            warnings.append(
+                f"{p} references deprecated `askit prompt-hook`; remove the hook entry "
+                "(currently handled as a fail-open no-op so prompts are never blocked)."
+            )
+    return warnings
+
+
+def _cmd_prompt_hook(args: argparse.Namespace) -> int:
+    """Fail-open compatibility shim for legacy ~/.claude/settings.json UserPromptSubmit hooks.
+
+    Always exits 0 so an outdated client hook configuration can never block Cursor or Claude Code prompts.
+    """
+    if getattr(args, "verbose", False):
+        print(
+            "askit: `prompt-hook` is deprecated and runs as a fail-open no-op; "
+            "remove it from ~/.claude/settings.json.",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -512,6 +556,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check local session directories and archive hardening.")
     p_doc.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)
     p_doc.set_defaults(func=_cmd_doctor)
+
+    # Deprecated fail-open compatibility shim so legacy client hooks never brick prompts
+    p_ph = sub.add_parser(
+        "prompt-hook",
+        help="Deprecated fail-open no-op shim for legacy Claude/Cursor prompt hooks (always exits 0).",
+    )
+    p_ph.add_argument("--format", default="claude", help="Ignored (legacy compatibility flag).")
+    p_ph.add_argument("--verbose", action="store_true", help="Print deprecation notice to stderr.")
+    p_ph.set_defaults(func=_cmd_prompt_hook)
 
     # tasks (JSON DAG feature ledger)
     p_tk = sub.add_parser("tasks", help="Sleep-safe JSON task DAG ledger (ready queue, Default-FAIL completion, auto-escalation).")

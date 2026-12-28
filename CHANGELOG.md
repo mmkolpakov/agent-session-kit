@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.2.1] - 2026-12-28
+
+- **Fail-open `askit prompt-hook` compatibility shim (`agent_session_kit/cli.py`):** added a deprecated fail-open no-op `prompt-hook` subcommand (always exits `0`) so legacy `~/.claude/settings.json` or Cursor hooks referencing `askit prompt-hook` can never hard-block prompts with `exit 2`.
+- **Client hook diagnostics (`askit doctor`, `check_client_hooks`):** `askit doctor` now inspects `~/.claude/settings.json` and `~/.cursor/hooks.json` and warns when deprecated `askit prompt-hook` entries are still present.
+
 ## [2.2.0] - 2026-12-27
 
 - **Live 1-screen status & velocity board (`askit status`, `build_live_status`):** inspects `.ai/tasks.json`, `.ai/inbox.jsonl`, and `.ai/heartbeat.json` in `<50ms` (zero LLM calls) to show live runner PID state (`RUNNING` / `STALE_CRASHED` / `IDLE`), active task, queue counts, wave velocity (`waves/hr`, avg wave duration), budget usage, transient retries, and open decisions.
