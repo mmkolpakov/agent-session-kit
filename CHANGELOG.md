@@ -2,6 +2,10 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.2.2] - 2026-12-28
+
+- **PEP 621 packaging fix (`pyproject.toml`):** removed invalid `url` key from `project.authors` so `uv tool install` / `pip install` builds cleanly with modern `setuptools`.
+
 ## [2.2.1] - 2026-12-28
 
 - **Fail-open `askit prompt-hook` compatibility shim (`agent_session_kit/cli.py`):** added a deprecated fail-open no-op `prompt-hook` subcommand (always exits `0`) so legacy `~/.claude/settings.json` or Cursor hooks referencing `askit prompt-hook` can never hard-block prompts with `exit 2`.
