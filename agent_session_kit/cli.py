@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -214,28 +216,27 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"\nArchive repo: {repo_dir}")
     if not os.path.isdir(repo_dir):
         print("  - status: not initialized yet (run `agent-session-kit backup`)")
-        return 0
-
-    mode = stat.S_IMODE(os.stat(repo_dir).st_mode)
-    perm_ok = "OK" if mode == 0o700 else f"WARN (expected 0700, got {oct(mode)})"
-    print(f"  - permissions: {oct(mode)} -> {perm_ok}")
-
-    hook = os.path.join(repo_dir, ".git", "hooks", "pre-commit")
-    if os.environ.get("ASKIT_NO_GIT_HOOK", "").strip().lower() in ("1", "true", "yes"):
-        print("  - pre-commit secret hook: DISABLED (ASKIT_NO_GIT_HOOK=1)")
     else:
-        hook_ok = os.path.isfile(hook) and os.access(hook, os.X_OK)
-        print(f"  - pre-commit secret hook: {'OK' if hook_ok else 'MISSING'}")
+        mode = stat.S_IMODE(os.stat(repo_dir).st_mode)
+        perm_ok = "OK" if mode == 0o700 else f"WARN (expected 0700, got {oct(mode)})"
+        print(f"  - permissions: {oct(mode)} -> {perm_ok}")
 
-    if os.path.isdir(os.path.join(repo_dir, ".git")):
-        remotes = subprocess.run(
-            ["git", "-C", repo_dir, "remote"],
-            env=GIT_ENV,
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout.split()
-        print(f"  - git remotes: {', '.join(remotes) if remotes else 'none (local only)'}")
+        hook = os.path.join(repo_dir, ".git", "hooks", "pre-commit")
+        if os.environ.get("ASKIT_NO_GIT_HOOK", "").strip().lower() in ("1", "true", "yes"):
+            print("  - pre-commit secret hook: DISABLED (ASKIT_NO_GIT_HOOK=1)")
+        else:
+            hook_ok = os.path.isfile(hook) and os.access(hook, os.X_OK)
+            print(f"  - pre-commit secret hook: {'OK' if hook_ok else 'MISSING'}")
+
+        if os.path.isdir(os.path.join(repo_dir, ".git")):
+            remotes = subprocess.run(
+                ["git", "-C", repo_dir, "remote"],
+                env=GIT_ENV,
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.split()
+            print(f"  - git remotes: {', '.join(remotes) if remotes else 'none (local only)'}")
 
     if os.path.isdir("/run/systemd/system"):
         en = subprocess.run(
@@ -253,16 +254,59 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         t_state = f"enabled={en or 'not-installed'}, active={ac or 'inactive'}"
         print(f"\nBackup timer (systemd --user): {t_state}")
 
-    # Check Claude / Cursor hook configs for deprecated or dangling askit prompt-hook entries
+    # Check Claude / Cursor hook configs for invalid JSON, removed askit prompt-hook, or missing executables
     hook_issues = check_client_hooks()
     if hook_issues:
         print("\nClient hook warnings:")
         for w in hook_issues:
             print(f"  - [WARN] {w}")
+        if getattr(args, "strict", False):
+            return 1
     else:
-        print("\nClient hooks: OK (no deprecated/dangling askit hooks detected)")
+        print("\nClient hooks: OK (no broken or removed askit hooks detected)")
 
     return 0
+
+
+_SHELL_META_RE = re.compile(r"[|&;<>()`*?\n]")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HOOK_WRAPPERS = frozenset({"env", "bash", "sh", "zsh", "fish", "exec", "command", "nohup", "timeout", "nice"})
+
+
+def _check_hook_executable(cmd: str, home_base: str) -> str | None:
+    """Check explicit absolute/home executable paths in a hook command; skip ambiguous shell forms."""
+    if not cmd or _SHELL_META_RE.search(cmd):
+        return None
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return None
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    exe = tokens[idx]
+    if exe in _HOOK_WRAPPERS:
+        return None
+    if exe.startswith("~/"):
+        resolved = os.path.join(home_base, exe[2:])
+    elif exe.startswith("$HOME/"):
+        resolved = os.path.join(home_base, exe[6:])
+    elif exe.startswith("${HOME}/"):
+        resolved = os.path.join(home_base, exe[8:])
+    elif exe.startswith("/"):
+        resolved = exe
+    else:
+        # Skip relative paths (project-cwd dependent) and bare names (PATH/nvm/GUI dependent)
+        return None
+    if "$" in resolved:
+        return None
+    if not os.path.isfile(resolved):
+        return f"hook executable not found ({resolved})"
+    if not os.access(resolved, os.X_OK):
+        return f"hook executable is not executable ({resolved}; chmod +x or fix path)"
+    return None
 
 
 def _extract_hook_commands(node: object) -> list[str]:
@@ -282,9 +326,10 @@ def _extract_hook_commands(node: object) -> list[str]:
 
 
 def check_client_hooks(home: str | None = None) -> list[str]:
-    """Parse ~/.claude/settings.json and ~/.cursor/hooks.json for removed askit prompt-hook entries."""
+    """Parse ~/.claude/settings.json and ~/.cursor/hooks.json for broken or removed hook commands."""
     base = os.path.expanduser(home or "~")
     warnings: list[str] = []
+    seen: set[tuple[str, str]] = set()
     for rel in (".claude/settings.json", ".cursor/hooks.json"):
         p = os.path.join(base, rel)
         if not os.path.isfile(p):
@@ -301,11 +346,19 @@ def check_client_hooks(home: str | None = None) -> list[str]:
             continue
         hooks_root = doc.get("hooks") if "hooks" in doc else doc
         for cmd in _extract_hook_commands(hooks_root):
+            key = (p, cmd)
+            if key in seen:
+                continue
+            seen.add(key)
             if "prompt-hook" in cmd and ("askit" in cmd or "agent-session-kit" in cmd):
                 warnings.append(
                     f"{p} references removed `askit prompt-hook` ({cmd!r}); remove this hook entry "
                     "(or migrate hooks to `aek hook` / native client settings)."
                 )
+                continue
+            exe_err = _check_hook_executable(cmd, base)
+            if exe_err:
+                warnings.append(f"{p}: {exe_err} (command={cmd!r})")
     return warnings
 
 
@@ -562,8 +615,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cv.set_defaults(func=_cmd_convert)
 
-    p_doc = sub.add_parser("doctor", help="Check local session directories and archive hardening.")
+    p_doc = sub.add_parser("doctor", help="Check local session directories, archive hardening, and client hook configs.")
     p_doc.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)
+    p_doc.add_argument("--strict", action="store_true", help="Exit 1 if client hook diagnostics report invalid JSON or broken/removed hooks.")
     p_doc.set_defaults(func=_cmd_doctor)
 
     # tasks (JSON DAG feature ledger)

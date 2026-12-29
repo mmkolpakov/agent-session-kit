@@ -2,6 +2,14 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.2.4] - 2026-12-29
+
+### Fixed
+- **`askit doctor` on fresh machines:** fixed an early return when the backup archive repository was not yet initialized so `systemd` timer and client hook checks always run.
+
+### Added
+- **Zero-false-positive client hook executable check & `--strict` flag:** `askit doctor` now verifies explicit absolute/`~`/`$HOME` executable paths inside `~/.claude/settings.json` and `~/.cursor/hooks.json` (skipping relative paths, bare PATH names, and shell pipelines/wrappers) and supports `askit doctor --strict` (exits `1` on invalid JSON or broken/removed hooks).
+
 ## [2.2.3] - 2026-12-29
 
 - **Removed legacy `askit prompt-hook` compatibility shim (`agent_session_kit/cli.py`):** keeps `agent-session-kit` free of stale hook shims (remove obsolete `askit prompt-hook` lines from client settings directly or delegate hooks to `aek hook` / native client setup).

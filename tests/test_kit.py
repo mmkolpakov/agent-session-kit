@@ -1505,6 +1505,51 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(len(bad_warns), 1)
             self.assertIn("invalid JSON", bad_warns[0])
 
+            # v2.2.4: explicit absolute/$HOME/~ hook executable checks with zero false positives
+            ok_bin = td / "good-hook.sh"
+            ok_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            ok_bin.chmod(0o755)
+            nonexec = td / "noexec.sh"
+            nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec.chmod(0o644)
+            (claude_dir / "settings.json").write_text(
+                json.dumps({
+                    "hooks": {
+                        "PreToolUse": [
+                            {"command": f"{ok_bin} --flag"},
+                            {"command": "$HOME/good-hook.sh"},
+                            {"command": "~/missing-hook.sh --strict"},
+                            {"command": f"FOO=1 {nonexec}"},
+                            # Safe skips: relative path, bare command, shell pipeline, wrapper
+                            {"command": "./project-hook.sh"},
+                            {"command": "python3 -c 'print(1)'"},
+                            {"command": "cat | grep foo"},
+                            {"command": "bash -c 'echo ok'"},
+                        ]
+                    }
+                }),
+                encoding="utf-8",
+            )
+            exe_warns = check_client_hooks(str(td))
+            self.assertEqual(len(exe_warns), 2)
+            self.assertTrue(any("not found" in w and "missing-hook.sh" in w for w in exe_warns))
+            self.assertTrue(any("not executable" in w and "noexec.sh" in w for w in exe_warns))
+
+            # Fresh machine without archive repo still executes client hook check & respects --strict
+            old_home = os.environ.get("HOME")
+            try:
+                os.environ["HOME"] = str(td)
+                self.assertEqual(cli_main(["doctor", "--repo", str(td / "no-archive")]), 0)
+                self.assertEqual(cli_main(["doctor", "--repo", str(td / "no-archive"), "--strict"]), 1)
+                (claude_dir / "settings.json").write_text(
+                    json.dumps({"hooks": {"PreToolUse": [{"command": str(ok_bin)}]}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(cli_main(["doctor", "--repo", str(td / "no-archive"), "--strict"]), 0)
+            finally:
+                if old_home is not None:
+                    os.environ["HOME"] = old_home
+
 
 if __name__ == "__main__":
     unittest.main()
