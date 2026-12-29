@@ -159,6 +159,7 @@ class SyntheticFixturesMixin:
             claude_dir=claude_dir,
             qwen_dir=qwen_dir,
             gigacode_dir=gigacode_dir,
+            opencode_db=os.path.join(base, "opencode.db"),
         )
 
 
@@ -1549,6 +1550,196 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             finally:
                 if old_home is not None:
                     os.environ["HOME"] = old_home
+
+    def test_v230_opencode_adapter_list_filter_and_sk_redaction(self) -> None:
+        import sqlite3
+        from agent_session_kit.adapters import discover_opencode_sessions, parse_opencode_session
+        from agent_session_kit.redact import (
+            PRE_COMMIT_HOOK_SCRIPT,
+            find_secrets,
+            install_pre_commit_hook,
+        )
+
+        # 1) sk_key catches real API keys (incl. base64url virtual keys & 16-char keys) and avoids CSS false positives
+        for real_key in (
+            "sk-proj-AbCdEf1234567890_XyZ",
+            "sk-ant-api03-1234567890abcdef_XYZ",
+            "sk-or-v1-abcdef1234567890123456",
+            "sk-9fJ2xQ_ab-13ZkLmNoPqRs",
+            "sk-dev-team-9fJ2xQab13ZkLmNoPqRs",
+            "sk-ab-cd-9Xk2LmQ7Rt4Zw8Yb",
+            "sk-Ab3dEf9hIj1lMn5p",
+            "sk-1234567890abcdefghij1234",
+        ):
+            self.assertIn("sk_key", find_secrets(f"token={real_key}"), real_key)
+            self.assertIn("[REDACTED_SK]", redact_text(f"token={real_key}"), real_key)
+
+        for css_ident in (
+            "sk-detail-header-skeleton",
+            "sk-trigger-panel-collapsed",
+            "sk-skeleton-card-body-row",
+            "sk-btn-v2-primary-active",
+        ):
+            self.assertEqual(find_secrets(f"class={css_ident}"), [], css_ident)
+            self.assertEqual(redact_text(f"class={css_ident}"), f"class={css_ident}")
+
+        # 2) Exact unmodified legacy pre-commit hook auto-upgrades; user-extended hook is NEVER clobbered
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            managed_repo = td / "managed"
+            (managed_repo / ".git" / "hooks").mkdir(parents=True)
+            # Reconstruct exact v2.2.4 hook text (matches _LEGACY_MANAGED_HOOK_SHA256S)
+            v224_hook = PRE_COMMIT_HOOK_SCRIPT.replace(
+                r"\b(sk-(?:(?:proj|ant|svcacct|live|test|or-v1|admin)-[A-Za-z0-9_-]{16,}|(?![a-z]{2,}(?:-[a-z0-9]+)+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{16,}))\b",
+                r"\b(sk-[A-Za-z0-9_-]{16,})\b",
+            )
+            legacy_hook = managed_repo / ".git" / "hooks" / "pre-commit"
+            legacy_hook.write_text(v224_hook, encoding="utf-8")
+            install_pre_commit_hook(str(managed_repo), overwrite=False)
+            self.assertEqual(legacy_hook.read_text(encoding="utf-8"), PRE_COMMIT_HOOK_SCRIPT)
+
+            extended_repo = td / "extended"
+            (extended_repo / ".git" / "hooks").mkdir(parents=True)
+            extended_hook = extended_repo / ".git" / "hooks" / "pre-commit"
+            extended_content = v224_hook + "\n# custom user check\n"
+            extended_hook.write_text(extended_content, encoding="utf-8")
+            install_pre_commit_hook(str(extended_repo), overwrite=False)
+            self.assertEqual(extended_hook.read_text(encoding="utf-8"), extended_content)
+
+            # 3) OpenCode v2 SQLite adapter + CWE-22 path traversal guard + exact stub filtering
+            oc_db = td / "opencode.db"
+            con = sqlite3.connect(str(oc_db))
+            con.executescript(
+                """
+                CREATE TABLE session_v2 (
+                    id TEXT PRIMARY KEY,
+                    directory TEXT,
+                    title TEXT,
+                    model TEXT,
+                    time_created INTEGER,
+                    time_updated INTEGER
+                );
+                CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    type TEXT,
+                    seq INTEGER,
+                    time_created INTEGER,
+                    data TEXT
+                );
+                CREATE TABLE session_part (
+                    message_id TEXT,
+                    session_id TEXT,
+                    ordinal INTEGER,
+                    type TEXT,
+                    time_created INTEGER,
+                    time_updated INTEGER,
+                    data TEXT
+                );
+                """
+            )
+            con.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "ses_demo_oc1",
+                    "/srv/stack/work",
+                    "OpenCode migration check",
+                    json.dumps({"id": "quanteex-anthropic/claude-sonnet-5-6"}),
+                    1798548000000,
+                    1798548100000,
+                ),
+            )
+            # Adversarial path-traversal session ID must stay strictly inside archive repo!
+            con.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "../../../tmp/askit-pwned-evil",
+                    "/srv/stack/work",
+                    "Why does the digest say (no user text)?",
+                    json.dumps({"id": "quanteex-anthropic/claude-sonnet-5-6"}),
+                    1798547000000,
+                    1798547100000,
+                ),
+            )
+            con.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)",
+                ("m1", "ses_demo_oc1", "user", 1, 1798548001000, json.dumps({"text": "Check CSS class sk-detail-header-skeleton"})),
+            )
+            con.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)",
+                ("m2", "ses_demo_oc1", "assistant", 2, 1798548002000, json.dumps({"model": {"id": "quanteex-anthropic/claude-sonnet-5-6"}})),
+            )
+            con.execute(
+                "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("m2", "ses_demo_oc1", 0, "reasoning", 1798548002100, 1798548002100, json.dumps({"type": "reasoning", "text": "internal thought"})),
+            )
+            con.execute(
+                "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("m2", "ses_demo_oc1", 1, "text", 1798548002200, 1798548002200, json.dumps({"type": "text", "text": "CSS class looks clean."})),
+            )
+            con.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)",
+                ("m3", "../../../tmp/askit-pwned-evil", "user", 1, 1798547001000, json.dumps({"text": "Why does the digest say (no user text)?"})),
+            )
+            con.commit()
+            con.close()
+
+            discovered = discover_opencode_sessions(str(oc_db))
+            self.assertEqual(len(discovered), 2)
+            ir = parse_opencode_session(str(oc_db), "ses_demo_oc1")
+            self.assertEqual(ir.agent, "opencode")
+            self.assertEqual(ir.cwd, "/srv/stack/work")
+            self.assertEqual(ir.model, "quanteex-anthropic/claude-sonnet-5-6")
+            self.assertEqual([(t.role, t.text) for t in ir.turns], [
+                ("user", "Check CSS class sk-detail-header-skeleton"),
+                ("assistant", "CSS class looks clean."),
+            ])
+            self.assertEqual(ir.dropped_items.get("opencode_reasoning"), 1)
+
+            # Empty Antigravity stub + 2 OpenCode sessions -> backup commits cleanly, zero traversal, exact stub filter
+            ag_empty = td / "ag" / "subagent-empty" / ".system_generated" / "logs"
+            ag_empty.mkdir(parents=True)
+            _write_jsonl(str(ag_empty / "transcript.jsonl"), [
+                {"type": "PLANNER_RESPONSE", "created_at": "2026-12-29T10:00:00Z", "content": "Subagent-only reply"},
+            ])
+            roots = SourceRoots(
+                antigravity_dir=str(td / "ag"),
+                codex_dir=str(td / "no-codex"),
+                claude_dir=str(td / "no-claude"),
+                qwen_dir=str(td / "no-qwen"),
+                gigacode_dir=str(td / "no-gigacode"),
+                opencode_db=str(oc_db),
+            )
+            arch = str(td / "archive")
+            summary = run_backup(arch, roots=roots, push=False)
+            self.assertTrue(summary.committed)
+            self.assertEqual(summary.exported_sessions, 3)
+            self.assertFalse(os.path.exists("/tmp/askit-pwned-evil.md"))
+
+            # Default list skips true '(no user text)' stub, keeps real prompt mentioning '(no user text)'!
+            default_rows = list_archived_sessions(arch, limit=10)
+            self.assertEqual(len(default_rows), 2)
+            self.assertTrue(any("Why does the digest say (no user text)?" in r["title"] for r in default_rows))
+            all_rows = list_archived_sessions(arch, limit=10, include_empty=True)
+            self.assertEqual(len(all_rows), 3)
+
+            # Handoff works for opencode
+            _src, ho_md = build_handoff_markdown("opencode", "ses_demo_oc1", repo_dir=arch, refresh=False)
+            self.assertIn("sk-detail-header-skeleton", ho_md)
+            self.assertIn("CSS class looks clean.", ho_md)
+
+            # Incremental session_part.data update without bumping session_v2.time_updated still invalidates backup cache!
+            con2 = sqlite3.connect(str(oc_db))
+            con2.execute(
+                "UPDATE session_part SET data = ?, time_updated = ? WHERE message_id = 'm2' AND ordinal = 1",
+                (json.dumps({"type": "text", "text": "CSS class looks clean and verified."}), 1798548009999),
+            )
+            con2.commit()
+            con2.close()
+            summary2 = run_backup(arch, roots=roots, push=False)
+            self.assertEqual(summary2.exported_sessions, 1)
+            _src2, ho_md2 = build_handoff_markdown("opencode", "ses_demo_oc1", repo_dir=arch, refresh=False)
+            self.assertIn("CSS class looks clean and verified.", ho_md2)
 
 
 if __name__ == "__main__":

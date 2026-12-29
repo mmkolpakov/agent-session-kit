@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from . import __version__
-from .adapters import SUPPORTED_AGENTS, SourceRoots, discover_session_files
+from .adapters import PACKABLE_AGENTS, SUPPORTED_AGENTS, SourceRoots, discover_session_files
 from .archive import (
     DEFAULT_ARCHIVE_DIR,
     GIT_ENV,
@@ -107,7 +107,12 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    rows = list_archived_sessions(repo_dir=args.repo, agent=args.agent, limit=args.limit)
+    rows = list_archived_sessions(
+        repo_dir=args.repo,
+        agent=args.agent,
+        limit=args.limit,
+        include_empty=args.include_empty,
+    )
     if not rows:
         print(f"No backed-up sessions found in {args.repo}. Run `agent-session-kit backup` first.")
         return 1
@@ -207,9 +212,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         ("claude", roots.claude_dir),
         ("qwen", roots.qwen_dir),
         ("gigacode", roots.gigacode_dir),
+        ("opencode", roots.opencode_db),
     ):
-        count = len(discover_session_files(agent, roots))
-        status = f"OK ({count} transcripts)" if os.path.isdir(path) else "not found"
+        exists = os.path.isfile(path) if agent == "opencode" else os.path.isdir(path)
+        count = len(discover_session_files(agent, roots)) if exists else 0
+        unit = "sessions" if agent == "opencode" else "transcripts"
+        status = f"OK ({count} {unit})" if exists else "not found"
         print(f"  - {agent:12s} {path} -> {status}")
 
     repo_dir = os.path.abspath(os.path.expanduser(args.repo))
@@ -522,7 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack = sub.add_parser(
         "pack", help="L1: pack a native session into a verified .tar.gz bundle for another machine."
     )
-    p_pack.add_argument("agent", choices=SUPPORTED_AGENTS)
+    p_pack.add_argument("agent", choices=PACKABLE_AGENTS)
     p_pack.add_argument("session", help="Session file/dir path, ID substring, or 'latest'.")
     p_pack.add_argument("--out", required=True, help="Output .tar.gz bundle path.")
     p_pack.add_argument("--source-home", default=None, help="Override recorded source $HOME.")
@@ -570,6 +578,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)
     p_ls.add_argument("--agent", choices=SUPPORTED_AGENTS, default=None)
     p_ls.add_argument("--limit", type=int, default=20)
+    p_ls.add_argument(
+        "--include-empty",
+        action="store_true",
+        help="Include empty/subagent sessions titled '(no user text)'.",
+    )
     p_ls.set_defaults(func=_cmd_list)
 
     p_sr = sub.add_parser("search", help="L2: search backed-up session digests.")

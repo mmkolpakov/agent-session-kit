@@ -2,6 +2,16 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.3.0] - 2026-12-29
+
+### Added
+- **Read-only OpenCode / OpenChamber session adapter (`adapters.py`, `archive.py`, `cli.py`):** discovers and parses OpenCode SQLite sessions (`~/.local/share/opencode/opencode.db`, overridable via `ASKIT_OPENCODE_DB`; supports v2 `session_v2`/`session_message`/`session_part` and v1 `session`/`message`/`part` schemas via `mode=ro` URI) for `askit backup`, `list`, `search`, `handoff`, and `doctor`.
+- **Cleaner `askit list` defaults (`--include-empty`):** skips empty/subagent stubs titled `(no user text)` before applying `--limit` so real user conversations are not buried under subagent transcripts (pass `--include-empty` to include them).
+
+### Fixed
+- **Zero CSS false positives on `sk-` secret redaction & pre-commit hook (`redact.py`):** tightened `sk_key` to match real API key formats (`sk-proj-`/`sk-ant-`/`sk-svcacct-`/`sk-or-v1-`/`sk-live-`/`sk-test-`/`sk-admin-` or 20+ alphanumeric chars) so hyphenated CSS identifiers like `sk-detail-header-row` no longer break `askit backup` git commits.
+- **Managed pre-commit hook auto-upgrade (`redact.py`):** `install_pre_commit_hook(..., overwrite=False)` now upgrades older `agent-session-kit` managed hooks (including legacy bash hooks) in place while never overwriting custom user-authored hooks.
+
 ## [2.2.4] - 2026-12-29
 
 ### Fixed

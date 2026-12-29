@@ -7,10 +7,13 @@ import glob
 import json
 import os
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
-SUPPORTED_AGENTS = ("antigravity", "codex", "claude", "qwen", "gigacode")
+SUPPORTED_AGENTS = ("antigravity", "codex", "claude", "qwen", "gigacode", "opencode")
+PACKABLE_AGENTS = ("antigravity", "codex", "claude", "qwen", "gigacode")
 QWEN_FAMILY_AGENTS = ("qwen", "gigacode")
 # Audited against @qwen-code/qwen-code@0.31.0 (chunk-DHAMKCLV.js) and gigacode-cli@26.11.141 (c-TVJ2HEHX.js)
 QWEN_NON_CONVERSATION_SUBTYPES = frozenset(
@@ -53,6 +56,11 @@ class SourceRoots:
     gigacode_dir: str = field(
         default_factory=lambda: os.path.expanduser(
             os.environ.get("ASKIT_GIGACODE_DIR", "~/.gigacode/projects")
+        )
+    )
+    opencode_db: str = field(
+        default_factory=lambda: os.path.expanduser(
+            os.environ.get("ASKIT_OPENCODE_DB", "~/.local/share/opencode/opencode.db")
         )
     )
 
@@ -594,6 +602,271 @@ def parse_gigacode(path: str) -> SessionIR:
     return parse_qwen_family(path, agent="gigacode")
 
 
+def _open_sqlite_ro(db_path: str) -> sqlite3.Connection:
+    """Open a SQLite database strictly read-only.
+
+    Falls back to `immutable=1` only when no non-empty `-wal` sidecar exists so
+    uncheckpointed WAL transactions are never silently omitted.
+    """
+    abs_path = os.path.abspath(os.path.expanduser(db_path))
+    quoted = quote(abs_path)
+    try:
+        con = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
+        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return con
+    except sqlite3.OperationalError:
+        wal_path = f"{abs_path}-wal"
+        if os.path.isfile(wal_path) and os.path.getsize(wal_path) > 0:
+            raise
+        return sqlite3.connect(f"file:{quoted}?mode=ro&immutable=1", uri=True, timeout=5.0)
+
+
+def _ms_to_utc_parts(ms: Any, fallback_path: str) -> tuple[str, str]:
+    try:
+        val = int(ms)
+        if val > 10_000_000_000:
+            ts = dt.datetime.fromtimestamp(val / 1000.0, tz=dt.timezone.utc)
+        elif val > 0:
+            ts = dt.datetime.fromtimestamp(val, tz=dt.timezone.utc)
+        else:
+            return _mtime_parts(fallback_path)
+        return ts.strftime("%Y-%m-%d %H:%M UTC"), ts.strftime("%Y-%m")
+    except (TypeError, ValueError, OSError):
+        return _mtime_parts(fallback_path)
+
+
+def _opencode_schema_mode(con: sqlite3.Connection) -> str | None:
+    tables = {
+        row[0]
+        for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if {"session_v2", "session_message", "session_part"}.issubset(tables):
+        if con.execute("SELECT 1 FROM session_v2 LIMIT 1").fetchone() is not None:
+            return "v2"
+    if {"session", "message", "part"}.issubset(tables):
+        if con.execute("SELECT 1 FROM session LIMIT 1").fetchone() is not None:
+            return "v1"
+    if {"session_v2", "session_message", "session_part"}.issubset(tables):
+        return "v2"
+    if {"session", "message", "part"}.issubset(tables):
+        return "v1"
+    return None
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except (json.JSONDecodeError, RecursionError):
+        return {}
+
+
+def discover_opencode_sessions(db_path: str) -> list[dict[str, Any]]:
+    """Return OpenCode SQLite session descriptors sorted newest-first (read-only)."""
+    abs_path = os.path.abspath(os.path.expanduser(db_path))
+    if not os.path.isfile(abs_path):
+        return []
+    try:
+        con = _open_sqlite_ro(abs_path)
+    except sqlite3.Error:
+        return []
+    try:
+        mode = _opencode_schema_mode(con)
+        if mode is None:
+            return []
+        s_tbl = "session_v2" if mode == "v2" else "session"
+        m_tbl = "session_message" if mode == "v2" else "message"
+        p_tbl = "session_part" if mode == "v2" else "part"
+        rows = con.execute(
+            f"""
+            SELECT s.id, s.title, s.directory, s.model, s.time_updated,
+                   (SELECT COUNT(*) FROM {m_tbl} m WHERE m.session_id = s.id) AS msg_count,
+                   (SELECT COUNT(*) FROM {p_tbl} p WHERE p.session_id = s.id) AS part_count,
+                   COALESCE((SELECT MAX(COALESCE(p.time_updated, p.time_created, 0)) FROM {p_tbl} p WHERE p.session_id = s.id), 0) AS part_updated_ms,
+                   COALESCE((SELECT SUM(LENGTH(COALESCE(p.data, ''))) FROM {p_tbl} p WHERE p.session_id = s.id), 0) AS part_bytes
+            FROM {s_tbl} s
+            ORDER BY COALESCE(s.time_updated, s.time_created, 0) DESC
+            """
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for sid, title, directory, model_raw, time_upd, msg_count, part_count, part_upd, part_bytes in rows:
+            if not sid:
+                continue
+            out.append(
+                {
+                    "id": str(sid),
+                    "title": str(title or ""),
+                    "directory": str(directory or ""),
+                    "model": model_raw,
+                    "time_updated_ms": int(time_upd or 0),
+                    "msg_count": int(msg_count or 0),
+                    "part_count": int(part_count or 0),
+                    "part_updated_ms": int(part_upd or 0),
+                    "part_bytes": int(part_bytes or 0),
+                }
+            )
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+def parse_opencode_session(db_path: str, session_id: str) -> SessionIR:
+    """Parse a single OpenCode SQLite session (v2 or v1 schema) into canonical SessionIR."""
+    abs_path = os.path.abspath(os.path.expanduser(db_path))
+    updated, month = _mtime_parts(abs_path) if os.path.isfile(abs_path) else ("", "")
+    ir = SessionIR(
+        agent="opencode",
+        session_id=session_id,
+        updated_utc=updated,
+        month=month,
+        source_path=f"{abs_path}#{session_id}",
+    )
+    if not os.path.isfile(abs_path):
+        return ir
+    try:
+        con = _open_sqlite_ro(abs_path)
+    except sqlite3.Error:
+        ir.note_dropped("sqlite_open_error")
+        return ir
+    try:
+        mode = _opencode_schema_mode(con)
+        if mode is None:
+            return ir
+        if mode == "v2":
+            srow = con.execute(
+                "SELECT directory, model, time_updated, time_created FROM session_v2 WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if not srow:
+                return ir
+            directory, model_raw, time_upd, time_cr = srow
+            ir.cwd = str(directory or "")
+            m_obj = _parse_json_obj(model_raw)
+            if m_obj.get("id"):
+                ir.model = str(m_obj["id"])
+            ir.updated_utc, ir.month = _ms_to_utc_parts(time_upd or time_cr, abs_path)
+
+            msgs = con.execute(
+                "SELECT id, type, time_created, data FROM session_message "
+                "WHERE session_id = ? ORDER BY seq ASC, time_created ASC",
+                (session_id,),
+            ).fetchall()
+            parts_by_msg: dict[str, list[tuple[str, str]]] = {}
+            for mid, ptype, pdata in con.execute(
+                "SELECT message_id, type, data FROM session_part "
+                "WHERE session_id = ? ORDER BY ordinal ASC, time_created ASC",
+                (session_id,),
+            ).fetchall():
+                parts_by_msg.setdefault(str(mid), []).append((str(ptype or ""), str(pdata or "")))
+
+            for mid, mtype, t_cr, mdata in msgs:
+                obj = _parse_json_obj(mdata)
+                ts_str = str(t_cr or "")
+                if mtype == "user":
+                    txt = str(obj.get("text") or "").strip()
+                    if not txt:
+                        pchunks: list[str] = []
+                        for ptype, pdata in parts_by_msg.get(str(mid), ()):
+                            if ptype == "text":
+                                pt = str(_parse_json_obj(pdata).get("text") or "").strip()
+                                if pt:
+                                    pchunks.append(pt)
+                        txt = "\n".join(pchunks).strip()
+                    if txt:
+                        ir.turns.append(Turn(role="user", text=txt, timestamp=ts_str))
+                elif mtype == "assistant":
+                    m_info = obj.get("model") if isinstance(obj.get("model"), dict) else {}
+                    model_id = str(m_info.get("id") or ir.model or "")
+                    if model_id:
+                        ir.model = model_id
+                    chunks: list[str] = []
+                    for ptype, pdata in parts_by_msg.get(str(mid), ()):
+                        if ptype == "text":
+                            pt = str(_parse_json_obj(pdata).get("text") or "").strip()
+                            if pt:
+                                chunks.append(pt)
+                        elif ptype == "reasoning":
+                            ir.note_dropped("opencode_reasoning")
+                        elif ptype == "tool":
+                            ir.note_dropped("tool_call")
+                        elif ptype:
+                            ir.note_dropped(f"opencode_part:{ptype}")
+                    txt = "\n".join(chunks).strip() or str(obj.get("text") or "").strip()
+                    if txt:
+                        ir.turns.append(Turn(role="assistant", text=txt, timestamp=ts_str, model=model_id))
+                elif mtype:
+                    ir.note_dropped(f"opencode_event:{mtype}")
+        else:
+            srow = con.execute(
+                "SELECT directory, model, time_updated, time_created FROM session WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if not srow:
+                return ir
+            directory, model_raw, time_upd, time_cr = srow
+            ir.cwd = str(directory or "")
+            m_obj = _parse_json_obj(model_raw)
+            if m_obj.get("id"):
+                ir.model = str(m_obj["id"])
+            elif isinstance(model_raw, str) and model_raw and not model_raw.startswith("{"):
+                ir.model = model_raw
+            ir.updated_utc, ir.month = _ms_to_utc_parts(time_upd or time_cr, abs_path)
+
+            msgs = con.execute(
+                "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC",
+                (session_id,),
+            ).fetchall()
+            parts_by_msg_v1: dict[str, list[dict[str, Any]]] = {}
+            for mid, pdata in con.execute(
+                "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC",
+                (session_id,),
+            ).fetchall():
+                parts_by_msg_v1.setdefault(str(mid), []).append(_parse_json_obj(pdata))
+
+            for mid, t_cr, mdata in msgs:
+                obj = _parse_json_obj(mdata)
+                role = str(obj.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                model_id = str(obj.get("modelID") or ir.model or "")
+                if model_id:
+                    ir.model = model_id
+                chunks_v1: list[str] = []
+                for pobj in parts_by_msg_v1.get(str(mid), ()):
+                    ptype = str(pobj.get("type") or "")
+                    if ptype == "text":
+                        pt = str(pobj.get("text") or "").strip()
+                        if pt:
+                            chunks_v1.append(pt)
+                    elif ptype == "reasoning":
+                        ir.note_dropped("opencode_reasoning")
+                    elif ptype in ("tool", "tool-invocation"):
+                        ir.note_dropped("tool_call")
+                    elif ptype:
+                        ir.note_dropped(f"opencode_part:{ptype}")
+                txt = "\n".join(chunks_v1).strip() or str(obj.get("text") or "").strip()
+                if txt:
+                    ir.turns.append(
+                        Turn(
+                            role=role,
+                            text=txt,
+                            timestamp=str(t_cr or ""),
+                            model=model_id if role == "assistant" else "",
+                        )
+                    )
+    except sqlite3.Error:
+        ir.note_dropped("sqlite_read_error")
+    finally:
+        con.close()
+    return ir
+
+
 def parse_session(agent: str, path: str) -> SessionIR:
     if agent == "antigravity":
         return parse_antigravity(path)
@@ -605,6 +878,11 @@ def parse_session(agent: str, path: str) -> SessionIR:
         return parse_qwen(path)
     if agent == "gigacode":
         return parse_gigacode(path)
+    if agent == "opencode":
+        if "#" in path:
+            db_path, sid = path.rsplit("#", 1)
+            return parse_opencode_session(db_path, sid)
+        raise ValueError("OpenCode sessions require '<db_path>#<session_id>' reference.")
     raise ValueError(f"Unsupported agent: {agent!r}")
 
 
@@ -613,7 +891,11 @@ def discover_session_files(agent: str, roots: SourceRoots) -> list[str]:
 
     For `qwen` and `gigacode`, discovers active `*/chats/*.jsonl` sessions and intentionally
     excludes `chats/archive/*.jsonl` to prevent duplicate active+archived session collisions.
+    For `opencode`, returns `'<opencode_db>#<session_id>'` descriptors sorted newest-first.
     """
+    if agent == "opencode":
+        abs_db = os.path.abspath(os.path.expanduser(roots.opencode_db))
+        return [f"{abs_db}#{s['id']}" for s in discover_opencode_sessions(abs_db)]
     if agent == "antigravity":
         pattern = os.path.join(
             roots.antigravity_dir, "*", ".system_generated", "logs", "transcript.jsonl"

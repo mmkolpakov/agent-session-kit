@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -30,7 +31,7 @@ _RAW_SECRET_RULES: list[tuple[str, str, str, str | None]] = [
     ),
     (
         "sk_key",
-        r"\b(sk-[A-Za-z0-9_-]{16,})\b",
+        r"\b(sk-(?:(?:proj|ant|svcacct|live|test|or-v1|admin)-[A-Za-z0-9_-]{16,}|(?![a-z]{2,}(?:-[a-z0-9]+)+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{16,}))\b",
         "[REDACTED_SK]",
         None,
     ),
@@ -166,13 +167,35 @@ def _resolve_git_hooks_dir(repo_dir: str) -> str:
     return os.path.join(dot_git, "hooks")
 
 
+# Exact SHA-256 digests of unmodified previously shipped agent-session-kit pre-commit hooks.
+# Only exact matches are auto-upgraded when overwrite=False so user-extended hooks are never clobbered.
+_LEGACY_MANAGED_HOOK_SHA256S = frozenset(
+    {
+        # Legacy bash secret gate shipped prior to Python hook generation
+        "c90fba060c163b01da49f2f2f56292fe171ac9256ac53bc74bff9507370eecda",
+        # v2.0.0..v2.2.4 Python hook (prior to CSS kebab-case sk_key fix)
+        "29777f5db2fbb787af78941ee0ae0c199f760c8fc17a17a2ee805c610ee5413e",
+    }
+)
+
+
+def _is_unmodified_legacy_hook(hook_path: str) -> bool:
+    try:
+        with open(hook_path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return False
+    return digest in _LEGACY_MANAGED_HOOK_SHA256S
+
+
 def install_pre_commit_hook(repo_dir: str, overwrite: bool = False) -> str:
-    """Install executable `.git/hooks/pre-commit` secret scanner into `repo_dir`."""
+    """Install (or auto-upgrade exact unmodified legacy) `.git/hooks/pre-commit` secret scanner."""
     hooks_dir = _resolve_git_hooks_dir(repo_dir)
     os.makedirs(hooks_dir, exist_ok=True)
     hook_path = os.path.join(hooks_dir, "pre-commit")
     if not overwrite and os.path.exists(hook_path):
-        return hook_path
+        if not _is_unmodified_legacy_hook(hook_path):
+            return hook_path
     with open(hook_path, "w", encoding="utf-8") as fh:
         fh.write(PRE_COMMIT_HOOK_SCRIPT)
     os.chmod(hook_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)

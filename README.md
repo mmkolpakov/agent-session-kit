@@ -11,7 +11,7 @@ flowchart LR
     Src -.->|"convert (lossy)"| Other["Target CLI format"]
 ```
 
-Supported tools: Antigravity, Codex CLI, Claude Code, Qwen Code CLI, and GigaCode CLI (plus stdin handoff to DeepSeek Harness `dsh`). See [docs/compatibility.md](docs/compatibility.md) for the full matrix and verification dates.
+Supported tools: Antigravity, Codex CLI, Claude Code, Qwen Code CLI, GigaCode CLI, and OpenCode / OpenChamber (`backup`/`list`/`search`/`handoff`/`doctor`; plus stdin handoff to DeepSeek Harness `dsh`). See [docs/compatibility.md](docs/compatibility.md) for the full matrix and verification dates.
 
 ## Install
 
@@ -103,6 +103,7 @@ All default paths can be overridden with environment variables:
 - `ASKIT_CLAUDE_DIR` (`~/.claude/projects`)
 - `ASKIT_QWEN_DIR` (`~/.qwen/projects`)
 - `ASKIT_GIGACODE_DIR` (`~/.gigacode/projects`)
+- `ASKIT_OPENCODE_DB` (`~/.local/share/opencode/opencode.db`)
 - `ASKIT_ARCHIVE_DIR` (`~/.local/share/ai-sessions-backup`; legacy alias `AI_SESSIONS_BACKUP_DIR` still supported)
 - `AGENT_MODEL_PROVIDER` (optional default `model_provider` when converting to Codex)
 - `ASKIT_NO_GIT_HOOK=1` (skip installing executable `.git/hooks/pre-commit` in restricted environments)

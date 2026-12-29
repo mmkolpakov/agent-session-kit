@@ -1,6 +1,6 @@
 ---
 name: agent-sessions
-description: Pack, restore, incrementally archive, redact, convert across coding harnesses (Antigravity, Codex, Claude Code, Qwen Code, GigaCode), and export author or blind handoffs using agent-session-kit (askit).
+description: Pack, restore, incrementally archive, redact, convert across coding harnesses (Antigravity, OpenCode, Codex, Claude Code, Qwen Code, GigaCode), and export author or blind handoffs using agent-session-kit (askit).
 ---
 
 # Agent Session Portability Workflow (`askit`)

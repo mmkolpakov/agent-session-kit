@@ -18,7 +18,9 @@ from .adapters import (
     SessionIR,
     SourceRoots,
     clean_title,
+    discover_opencode_sessions,
     discover_session_files,
+    parse_opencode_session,
     parse_session,
 )
 from .redact import install_pre_commit_hook, redact_text
@@ -39,6 +41,27 @@ class BackupSummary:
     committed: bool
     pushed: bool
     commit_message: str = ""
+
+
+_SAFE_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+
+
+def _safe_digest_relpath(repo_dir: str, agent: str, month: str, session_id: str) -> tuple[str, str]:
+    """Return `(rel, abs_out_path)` guaranteed to stay inside `repo_dir/sessions/<agent>/`."""
+    safe_month = month if _SAFE_MONTH_RE.match(month or "") else "unknown"
+    if _SAFE_SID_RE.match(session_id or "") and session_id not in (".", ".."):
+        safe_sid = session_id
+    else:
+        base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(session_id or "session")).strip("._") or "session"
+        digest = hashlib.sha256((session_id or "").encode("utf-8", errors="replace")).hexdigest()[:12]
+        safe_sid = f"{base[:48]}_{digest}"
+    rel = os.path.join("sessions", agent, safe_month, f"{safe_sid}.md")
+    repo_abs = os.path.abspath(repo_dir)
+    out_abs = os.path.abspath(os.path.join(repo_abs, rel))
+    if os.path.commonpath([repo_abs, out_abs]) != repo_abs:
+        raise ValueError(f"Refusing to write session digest outside archive root: {out_abs!r}")
+    return rel, out_abs
 
 
 def _clip(text: str, max_chars: int = 3000) -> str:
@@ -199,6 +222,53 @@ def run_backup(
         index_rows: list[tuple[str, str, str, str, str]] = []
 
         for agent in SUPPORTED_AGENTS:
+            if agent == "opencode":
+                abs_db = os.path.abspath(os.path.expanduser(roots.opencode_db))
+                for sess in discover_opencode_sessions(abs_db):
+                    sid = sess["id"]
+                    key = f"{abs_db}#{sid}"
+                    sig = (
+                        f"opencode:{sess['time_updated_ms']}:{sess['msg_count']}:"
+                        f"{sess.get('part_count', 0)}:{sess.get('part_updated_ms', 0)}:{sess.get('part_bytes', 0)}"
+                    )
+                    cached = state.get(key)
+                    if cached and cached.get("sig") == sig and os.path.isfile(cached.get("out", "")):
+                        index_rows.append(
+                            (cached["updated"], agent, cached["id"], cached["title"], cached["rel"])
+                        )
+                        continue
+                    ir = parse_opencode_session(abs_db, sid)
+                    if not ir.turns:
+                        continue
+                    rel, out_path = _safe_digest_relpath(repo_dir, agent, ir.month, ir.session_id)
+                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                    md = render_digest(ir)
+                    with open(out_path, "w", encoding="utf-8", errors="replace") as fh:
+                        fh.write(md)
+                    mtime_sec = (
+                        sess["time_updated_ms"] / 1000.0
+                        if sess["time_updated_ms"] > 10_000_000_000
+                        else float(sess["time_updated_ms"] or 0)
+                    )
+                    if mtime_sec > 0:
+                        try:
+                            os.utime(out_path, (mtime_sec, mtime_sec))
+                        except OSError:
+                            pass
+                    first_user = next((t.text for t in ir.turns if t.role == "user"), sess["title"] or "(no user text)")
+                    title = redact_text(clean_title(first_user))
+                    state[key] = {
+                        "sig": sig,
+                        "out": out_path,
+                        "rel": rel,
+                        "updated": ir.updated_utc,
+                        "id": ir.session_id,
+                        "title": title,
+                    }
+                    index_rows.append((ir.updated_utc, agent, ir.session_id, title, rel))
+                    exported += 1
+                continue
+
             for path in discover_session_files(agent, roots):
                 try:
                     st = os.stat(path)
@@ -215,8 +285,7 @@ def run_backup(
                 ir = parse_session(agent, path)
                 if not ir.turns:
                     continue
-                rel = os.path.join("sessions", agent, ir.month, f"{ir.session_id}.md")
-                out_path = os.path.join(repo_dir, rel)
+                rel, out_path = _safe_digest_relpath(repo_dir, agent, ir.month, ir.session_id)
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
                 md = render_digest(ir)
                 with open(out_path, "w", encoding="utf-8", errors="replace") as fh:
@@ -252,7 +321,7 @@ def run_backup(
         idx_lines = [
             "# AI Sessions Archive Index",
             "",
-            f"Total indexed sessions: **{len(index_rows)}** (Antigravity + Codex + Claude Code + Qwen Code + GigaCode)",
+            f"Total indexed sessions: **{len(index_rows)}** (Antigravity + Codex + Claude Code + Qwen Code + GigaCode + OpenCode)",
             "",
             "| Updated (UTC) | Agent | Session | Summary |",
             "|---|---|---|---|",
@@ -326,21 +395,32 @@ def _archive_session_files(repo_dir: str, agent: str | None = None) -> list[str]
 
 
 def list_archived_sessions(
-    repo_dir: str = DEFAULT_ARCHIVE_DIR, agent: str | None = None, limit: int = 20
+    repo_dir: str = DEFAULT_ARCHIVE_DIR,
+    agent: str | None = None,
+    limit: int = 20,
+    include_empty: bool = False,
 ) -> list[dict[str, str]]:
-    """Return metadata rows for recent backed-up sessions."""
+    """Return metadata rows for recent backed-up sessions.
+
+    By default skips empty/subagent stubs titled '(no user text)' before applying `limit`
+    so real user conversations are not buried under subagent transcripts.
+    """
     base = os.path.join(os.path.abspath(os.path.expanduser(repo_dir)), "sessions")
     rows: list[dict[str, str]] = []
-    for path in _archive_session_files(repo_dir, agent)[:limit]:
+    for path in _archive_session_files(repo_dir, agent):
         rel = os.path.relpath(path, base)
         with open(path, encoding="utf-8", errors="replace") as fh:
             head = [fh.readline().strip() for _ in range(7)]
         title = head[0].lstrip("# ").strip() if head else rel
+        if not include_empty and (title == "(no user text)" or title.endswith("] (no user text)")):
+            continue
         updated = next(
             (line.split("**Updated:**", 1)[1].strip() for line in head if "**Updated:**" in line),
             "",
         )
         rows.append({"updated": updated, "rel": rel, "title": title, "path": path})
+        if len(rows) >= limit:
+            break
     return rows
 
 
