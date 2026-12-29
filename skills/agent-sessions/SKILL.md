@@ -28,3 +28,11 @@ Use this skill when moving a coding session across machines or harnesses, backin
    ```bash
    askit handoff --view blind --grounding GROUNDING_PACK.md --artifact path/to/draft.md --strict-blind --out .ai/handoff/blind.md
    ```
+5. **Overnight Disk Continuity & Health Check (`tasks` / `inbox` / `digest` / `status` / `sleep-loop` / `doctor`):**
+   ```bash
+   askit tasks ready
+   askit status
+   askit sleep-loop --worker-cmd ./worker.sh --budget-usd 5
+   askit digest
+   askit doctor
+   ```
