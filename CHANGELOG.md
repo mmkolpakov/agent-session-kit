@@ -2,6 +2,11 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.2.3] - 2026-12-29
+
+- **Removed legacy `askit prompt-hook` compatibility shim (`agent_session_kit/cli.py`):** keeps `agent-session-kit` free of stale hook shims (remove obsolete `askit prompt-hook` lines from client settings directly or delegate hooks to `aek hook` / native client setup).
+- **JSON-parsed `check_client_hooks` (`askit doctor`):** parses `~/.claude/settings.json` and `~/.cursor/hooks.json` as structured JSON (inspecting active `command` entries and reporting malformed JSON instead of raw substring matching).
+
 ## [2.2.2] - 2026-12-28
 
 - **PEP 621 packaging fix (`pyproject.toml`):** removed invalid `url` key from `project.authors` so `uv tool install` / `pip install` builds cleanly with modern `setuptools`.

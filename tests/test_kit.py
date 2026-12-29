@@ -1473,11 +1473,12 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_sleep_loop(tasks_path=tasks2_p, heartbeat_path=hb_p, worker_cmd="true", cwd=root, retry_backoff_s=float("inf"))
 
-    def test_v221_prompt_hook_fail_open_and_doctor_hook_check(self) -> None:
-        from agent_session_kit.cli import check_client_hooks, main as cli_main
+    def test_v223_doctor_json_client_hook_check_and_no_prompt_hook_shim(self) -> None:
+        from agent_session_kit.cli import build_parser, check_client_hooks
 
-        rc = cli_main(["prompt-hook", "--format", "claude"])
-        self.assertEqual(rc, 0)
+        # Legacy compatibility shim removed (clean scope)
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["prompt-hook"])
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -1491,8 +1492,18 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
             self.assertEqual(len(warns), 1)
             self.assertIn("prompt-hook", warns[0])
 
-            (claude_dir / "settings.json").write_text(json.dumps({"hooks": {}}), encoding="utf-8")
+            # Unrelated metadata containing substrings must NOT false-positive
+            (claude_dir / "settings.json").write_text(
+                json.dumps({"note": "formerly used askit prompt-hook", "hooks": {}}),
+                encoding="utf-8",
+            )
             self.assertEqual(check_client_hooks(str(td)), [])
+
+            # Malformed JSON is reported clearly
+            (claude_dir / "settings.json").write_text("{not valid json", encoding="utf-8")
+            bad_warns = check_client_hooks(str(td))
+            self.assertEqual(len(bad_warns), 1)
+            self.assertIn("invalid JSON", bad_warns[0])
 
 
 if __name__ == "__main__":

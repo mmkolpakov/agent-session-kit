@@ -265,8 +265,24 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_hook_commands(node: object) -> list[str]:
+    """Recursively extract active `command` strings from JSON hook definitions."""
+    cmds: list[str] = []
+    if isinstance(node, dict):
+        cmd = node.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            cmds.append(cmd.strip())
+        for k, v in node.items():
+            if k != "command":
+                cmds.extend(_extract_hook_commands(v))
+    elif isinstance(node, list):
+        for item in node:
+            cmds.extend(_extract_hook_commands(item))
+    return cmds
+
+
 def check_client_hooks(home: str | None = None) -> list[str]:
-    """Inspect ~/.claude/settings.json and ~/.cursor/hooks.json for deprecated askit hook commands."""
+    """Parse ~/.claude/settings.json and ~/.cursor/hooks.json for removed askit prompt-hook entries."""
     base = os.path.expanduser(home or "~")
     warnings: list[str] = []
     for rel in (".claude/settings.json", ".cursor/hooks.json"):
@@ -275,29 +291,22 @@ def check_client_hooks(home: str | None = None) -> list[str]:
             continue
         try:
             with open(p, encoding="utf-8") as fh:
-                raw = fh.read()
+                doc = json.load(fh)
         except OSError:
             continue
-        if "prompt-hook" in raw and ("askit" in raw or "agent-session-kit" in raw):
-            warnings.append(
-                f"{p} references deprecated `askit prompt-hook`; remove the hook entry "
-                "(currently handled as a fail-open no-op so prompts are never blocked)."
-            )
+        except json.JSONDecodeError as exc:
+            warnings.append(f"{p} contains invalid JSON ({exc})")
+            continue
+        if not isinstance(doc, dict):
+            continue
+        hooks_root = doc.get("hooks") if "hooks" in doc else doc
+        for cmd in _extract_hook_commands(hooks_root):
+            if "prompt-hook" in cmd and ("askit" in cmd or "agent-session-kit" in cmd):
+                warnings.append(
+                    f"{p} references removed `askit prompt-hook` ({cmd!r}); remove this hook entry "
+                    "(or migrate hooks to `aek hook` / native client settings)."
+                )
     return warnings
-
-
-def _cmd_prompt_hook(args: argparse.Namespace) -> int:
-    """Fail-open compatibility shim for legacy ~/.claude/settings.json UserPromptSubmit hooks.
-
-    Always exits 0 so an outdated client hook configuration can never block Cursor or Claude Code prompts.
-    """
-    if getattr(args, "verbose", False):
-        print(
-            "askit: `prompt-hook` is deprecated and runs as a fail-open no-op; "
-            "remove it from ~/.claude/settings.json.",
-            file=sys.stderr,
-        )
-    return 0
 
 
 def _cmd_tasks_init(args: argparse.Namespace) -> int:
@@ -556,15 +565,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check local session directories and archive hardening.")
     p_doc.add_argument("--repo", default=DEFAULT_ARCHIVE_DIR)
     p_doc.set_defaults(func=_cmd_doctor)
-
-    # Deprecated fail-open compatibility shim so legacy client hooks never brick prompts
-    p_ph = sub.add_parser(
-        "prompt-hook",
-        help="Deprecated fail-open no-op shim for legacy Claude/Cursor prompt hooks (always exits 0).",
-    )
-    p_ph.add_argument("--format", default="claude", help="Ignored (legacy compatibility flag).")
-    p_ph.add_argument("--verbose", action="store_true", help="Print deprecation notice to stderr.")
-    p_ph.set_defaults(func=_cmd_prompt_hook)
 
     # tasks (JSON DAG feature ledger)
     p_tk = sub.add_parser("tasks", help="Sleep-safe JSON task DAG ledger (ready queue, Default-FAIL completion, auto-escalation).")
