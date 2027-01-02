@@ -116,6 +116,19 @@ def _file_lock(path: Path) -> Iterator[None]:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def _runner_lock(tasks_path: Path) -> Iterator[None]:
+    """Serialize sleep-loop workers for one task file, including worker execution."""
+    lock_path = tasks_path.parent / f".{tasks_path.name}.runner.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = None
@@ -303,11 +316,10 @@ def _receipt_is_pass(
     if not isinstance(obj, dict):
         return False
     rec_tid = obj.get("task_id")
-    if rec_tid is not None and str(rec_tid) != expected_task_id:
+    if str(rec_tid or "") != expected_task_id:
         return False
-    if expected_oracle_cmd and obj.get("oracle_cmd") is not None:
-        if str(obj.get("oracle_cmd")).strip() != expected_oracle_cmd.strip():
-            return False
+    if expected_oracle_cmd and str(obj.get("oracle_cmd") or "").strip() != expected_oracle_cmd.strip():
+        return False
     verdict = str(obj.get("verdict") or obj.get("status") or "").upper()
     return verdict == "PASS" or obj.get("ok") is True
 
@@ -749,7 +761,7 @@ def _requeue_transient_task(tasks_path: Path, task_id: str, reason: str, spent_u
         _atomic_write_json(tasks_path, data)
 
 
-def run_sleep_loop(
+def _run_sleep_loop_unlocked(
     *,
     tasks_path: str | Path = DEFAULT_TASKS_FILE,
     inbox_path: str | Path = DEFAULT_INBOX_FILE,
@@ -968,3 +980,40 @@ def run_sleep_loop(
     summary["digest_path"] = str(dpath)
     summary["heartbeat_path"] = str(hpath)
     return summary
+
+
+def run_sleep_loop(
+    *,
+    tasks_path: str | Path = DEFAULT_TASKS_FILE,
+    inbox_path: str | Path = DEFAULT_INBOX_FILE,
+    digest_path: str | Path = DEFAULT_DIGEST_FILE,
+    heartbeat_path: str | Path = DEFAULT_HEARTBEAT_FILE,
+    worker_cmd: str,
+    cwd: str | Path = ".",
+    max_waves: int = 10,
+    budget_usd: float | None = None,
+    stop_file: str | Path = ".ai/STOP",
+    wave_timeout_s: int = 600,
+    oracle_timeout_s: int = 180,
+    retry_backoff_s: float = 15.0,
+    max_transient_retries: int = 3,
+) -> dict[str, Any]:
+    """Run the unattended loop while excluding a second runner on the same queue."""
+    root = Path(cwd).resolve()
+    tpath = _resolve_under_root(tasks_path, root)
+    with _runner_lock(tpath):
+        return _run_sleep_loop_unlocked(
+            tasks_path=tasks_path,
+            inbox_path=inbox_path,
+            digest_path=digest_path,
+            heartbeat_path=heartbeat_path,
+            worker_cmd=worker_cmd,
+            cwd=cwd,
+            max_waves=max_waves,
+            budget_usd=budget_usd,
+            stop_file=stop_file,
+            wave_timeout_s=wave_timeout_s,
+            oracle_timeout_s=oracle_timeout_s,
+            retry_backoff_s=retry_backoff_s,
+            max_transient_retries=max_transient_retries,
+        )

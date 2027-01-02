@@ -2,6 +2,12 @@
 
 All notable changes to `agent-session-kit` are documented in this file.
 
+## [2.3.1] - 2027-01-02
+
+### Fixed
+- **Exclusive queue runner lock (`agent_session_kit/overnight.py`):** `run_sleep_loop` now acquires an exclusive `flock` (`.<tasks>.runner.lock`) across the entire unattended run so two concurrent `sleep-loop` processes cannot race on the same task queue.
+- **Strict receipt binding (`agent_session_kit/overnight.py`):** `_receipt_is_pass` now rejects unbound `PASS` receipts that omit `task_id` or `oracle_cmd`, requiring exact matches against the expected task and oracle command.
+
 ## [2.3.0] - 2026-12-29
 
 ### Added

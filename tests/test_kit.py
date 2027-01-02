@@ -1551,6 +1551,48 @@ class TestQwenAndGigaCodeSupport(SyntheticFixturesMixin, unittest.TestCase):
                 if old_home is not None:
                     os.environ["HOME"] = old_home
 
+    def test_receipt_binding_rejects_unbound_pass_receipts(self) -> None:
+        from agent_session_kit.overnight import _receipt_is_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            receipt.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+            self.assertFalse(
+                _receipt_is_pass(
+                    receipt,
+                    expected_task_id="T1",
+                    expected_oracle_cmd="test -s artifact.txt",
+                )
+            )
+
+            receipt.write_text(
+                json.dumps({"task_id": "T1", "verdict": "PASS"}),
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                _receipt_is_pass(
+                    receipt,
+                    expected_task_id="T1",
+                    expected_oracle_cmd="test -s artifact.txt",
+                )
+            )
+
+            receipt.write_text(
+                json.dumps({
+                    "task_id": "T1",
+                    "oracle_cmd": "test -s artifact.txt",
+                    "verdict": "PASS",
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                _receipt_is_pass(
+                    receipt,
+                    expected_task_id="T1",
+                    expected_oracle_cmd="test -s artifact.txt",
+                )
+            )
+
     def test_v230_opencode_adapter_list_filter_and_sk_redaction(self) -> None:
         import sqlite3
         from agent_session_kit.adapters import discover_opencode_sessions, parse_opencode_session
